@@ -22,6 +22,15 @@ Example from a Python file in the same ``codes`` directory::
     value = calculate_value(stock_daily, stock_monthly)
 
 From the project root, use ``from codes.factor_construction_daily import ...``.
+
+To calculate and save all three signals, run from the project root::
+
+    python codes/factor_construction_daily.py
+
+The script reads ``data/stock_data_new`` relative to this file's project root
+and writes ``daily_size.parquet``, ``daily_momentum.parquet``, and
+``daily_value.parquet`` under ``data/factors``. Each file contains all daily
+stock observations, including missing signals, ordered by ticker and date.
 See the notes at the end of this file for accepted data and calculation limits.
 """
 
@@ -225,6 +234,93 @@ def calculate_value(
     allowed = matched["be_filed"].lt(daily["date"].reset_index(drop=True))
     signal = (book / cap.reset_index(drop=True)).where(allowed & book.gt(0) & cap.gt(0))
     return _output(daily, signal)
+
+
+def main() -> None:
+    """Calculate all signals in ticker batches and save three Parquet files.
+
+    Each batch retains the full history of its tickers. No universe filter is
+    applied, and all calculation defaults (including annual-only value) remain
+    unchanged. Batching limits memory use without shortening momentum history.
+    Running again replaces the three output files.
+    """
+    from contextlib import ExitStack
+    from pathlib import Path
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    project_root = Path(__file__).resolve().parents[1]
+    input_dir = project_root / "data" / "stock_data_new"
+    output_dir = project_root / "data" / "factors"
+    daily_path = input_dir / "stock_daily.parquet"
+    monthly_path = input_dir / "stock_monthly.parquet"
+    for path in (daily_path, monthly_path):
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing input data: {path}")
+
+    tickers = pq.read_table(daily_path, columns=["ticker"])["ticker"].unique().to_pylist()
+    if not tickers or any(ticker is None for ticker in tickers):
+        raise ValueError("Daily input must contain nonmissing ticker identifiers.")
+    tickers = sorted(tickers)
+    monthly = pd.read_parquet(monthly_path, columns=[
+        "date", "ticker", "shares_outstanding", "book_equity", "be_filed",
+        "be_period_end", "be_tag", "be_form",
+    ])
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    schema = pa.schema([
+        ("date", pa.timestamp("ns")),
+        ("ticker", pa.string()),
+        ("value", pa.float64()),
+    ])
+    calculators = {
+        "size": lambda frame, snapshots: calculate_size(frame, snapshots),
+        "momentum": lambda frame, snapshots: calculate_momentum(frame),
+        "value": lambda frame, snapshots: calculate_value(frame, snapshots),
+    }
+    paths = {name: output_dir / f"daily_{name}.parquet" for name in calculators}
+    counts = {name: {"rows": 0, "valid": 0} for name in calculators}
+    ticker_batch_size = 250
+    batch_count = (len(tickers) + ticker_batch_size - 1) // ticker_batch_size
+    print(f"Input: {input_dir}", flush=True)
+    print(f"Calculating {len(tickers):,} tickers in {batch_count} batches.", flush=True)
+
+    with ExitStack() as stack:
+        writers = {
+            name: stack.enter_context(pq.ParquetWriter(path, schema, compression="zstd"))
+            for name, path in paths.items()
+        }
+        for batch_number, start in enumerate(range(0, len(tickers), ticker_batch_size), 1):
+            batch_tickers = tickers[start:start + ticker_batch_size]
+            daily_batch = pd.read_parquet(
+                daily_path, columns=["date", "ticker", "close", "adj_close"],
+                filters=[("ticker", "in", batch_tickers)],
+            )
+            monthly_batch = monthly.loc[monthly["ticker"].isin(batch_tickers)]
+            for name, calculate in calculators.items():
+                result = calculate(daily_batch, monthly_batch)
+                counts[name]["rows"] += len(result)
+                counts[name]["valid"] += int(result["value"].notna().sum())
+                result = result.sort_values(["ticker", "date"]).reset_index(drop=True)
+                table = pa.Table.from_pandas(result, schema=schema, preserve_index=False)
+                writers[name].write_table(table)
+                del table, result
+            del daily_batch, monthly_batch
+            print(f"Completed batch {batch_number}/{batch_count}.", flush=True)
+
+    for name, path in paths.items():
+        stats = counts[name]
+        print(
+            f"Saved {path.name}: {stats['rows']:,} rows; "
+            f"{stats['valid']:,} valid signals; {path.stat().st_size / 1e6:.1f} MB",
+            flush=True,
+        )
+    print(f"Output: {output_dir}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
 
 
 # ---------------------------------------------------------------------------
