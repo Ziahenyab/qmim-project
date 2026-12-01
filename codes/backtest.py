@@ -1,55 +1,14 @@
-"""Monthly, long-only single-factor stock backtests. Python >=3.10.
-Dependencies: pip install pandas numpy matplotlib
+"""Monthly long-only, equal-weight single-factor backtests.
 
-QUICK START (other modules can import this file):
-    from backtest import FactorBacktester, backtest
+Inputs: factors (ticker, date, factor_value) and either forward returns
+(ticker, date, forward_return_1m) or monthly prices (ticker, date, adj_close).
+Dates identify formation months; returns are decimals (0.01 = 1%).
+Apply the eligible universe before calling.
 
-    # factors: ticker, date, factor_value (information known at month t end)
-    # returns: ticker, date, forward_return_1m
-    # IMPORTANT: returns.date is the FORMATION month t, NOT holding month t+1.
-    engine = FactorBacktester(forward_returns=returns)
-    result = engine.run(factors, top_fraction=0.20, higher_is_better=True)
-    print(result.metrics)
-    print(result.monthly)
-    result.plot()                       # returns matplotlib Figure; never calls show()
-    result.plot(save_path="backtest.png")
-
-    # For size, smaller market cap is preferred:
-    size_result = engine.run(size_factors, higher_is_better=False)
-
-    # Alternatively supply monthly split/dividend-adjusted prices:
-    result = backtest(factors, prices=monthly_prices)
-    # monthly_prices columns: ticker, date, adj_close; one row per stock/month.
-    # Supply genuine month-end observations, not last pre-delisting daily quotes.
-
-    # Adapter for our previously merged data:
-    factors = df[['ticker', 'formation_date', 'momentum_12_2']].rename(
-        columns={'formation_date': 'date', 'momentum_12_2': 'factor_value'})
-    factors = factors.loc[df['formation_eligible_three_signals']]
-    returns = df[['ticker', 'formation_date', 'forward_return_1m']].rename(
-        columns={'formation_date': 'date'})
-    result = backtest(factors, forward_returns=returns)
-
-DESIGN / LIMITATIONS
-- One factor per call; upstream must apply the point-in-time eligible universe.
-- Rank each month's finite signals, select score > 1-top_fraction, equal weight.
-  Ties use average ranks (same rule as our notebook), so counts can vary.
-- Signals at t end hold over t+1. No fitted parameters or automatic tuning.
-- Default missing_policy='exclude': retrospectively exclude selected holdings with
-  missing next-month returns and reweight remaining holdings. This requested
-  simplification can introduce survivorship/selection bias. It is NOT a tradable
-  rule and does not recover delisting or acquisition proceeds. Coverage and both
-  original and effective weights are retained. 'strict' raises instead.
-- Trailing months beyond the observed return horizon are excluded and reported.
-  Internal missing months are preserved. Entirely unobserved portfolio returns
-  remain NaN; metrics/plots refuse to silently skip these months.
-- Price mode matches exact adjacent CALENDAR months (never the next available row).
-- Gross close-to-close returns only: no transaction costs, slippage or execution
-  delay. Same-close execution is an assumption; use executable forward returns
-  from upstream for a more realistic simulation. No live trading/API downloads.
-- Annualized mean = 12 * arithmetic monthly mean. CAGR is geometric.
-  Sharpe subtracts a constant monthly equivalent of annual_risk_free_rate.
-  Stock-level momentum and timing allocations BETWEEN factors are separate modules.
+'exclude' drops missing selected returns and reweights; this can bias results.
+'strict' raises instead. Unknown portfolio months block metrics and plots.
+Price mode matches adjacent calendar months. Returns are gross, with no costs
+or execution delay; same-close execution is an assumption.
 """
 from __future__ import annotations
 
@@ -92,12 +51,9 @@ def _panel(data: pd.DataFrame, value: str) -> pd.DataFrame:
 
 @dataclass
 class BacktestResult:
-    """monthly indexed by HOLDING month; holdings indexed by formation_month/ticker.
+    """Monthly returns/coverage, stock holdings/weights, and run metadata.
 
-    monthly: gross return, wealth, drawdown, selected/observed counts,
-    excluded count, missing target weight, and coverage.
-    holdings: signals, scores, forward returns, target/effective stock weights.
-    metadata: assumptions and excluded trailing formation months.
+    monthly uses holding months; holdings uses formation month and ticker.
     """
     monthly: pd.DataFrame
     holdings: pd.DataFrame
@@ -160,11 +116,7 @@ class BacktestResult:
 
 
 class FactorBacktester:
-    """Bind market data once; run multiple three-column factor DataFrames.
-
-    Supply exactly one of forward_returns or prices; neither is inferred from
-    factor values. All returns must be decimal (0.05 means 5%).
-    """
+    """Reuse either forward returns or monthly adjusted prices across factors."""
     def __init__(self, *, forward_returns: pd.DataFrame | None = None,
                  prices: pd.DataFrame | None = None):
         if (forward_returns is None) == (prices is None):
@@ -194,12 +146,10 @@ class FactorBacktester:
             higher_is_better: bool = True, missing_policy: str = 'exclude',
             annual_risk_free_rate: float = 0.0, name: str = 'Factor',
             start: str | None = None, end: str | None = None) -> BacktestResult:
-        """Backtest one factor; start/end restrict HOLDING months (e.g. '2020-01').
+        """Rank factor_value and select an equal-weight portfolio each month.
 
-        Factor columns must be ticker, date, factor_value. Missing signals
-        are ineligible at formation. start/end do not fit or tune any parameter.
-        At least one stock must be selected each month. An empty cross-section
-        raises rather than silently compressing time.
+        start/end restrict holding months. Missing signals are excluded;
+        empty selections raise. Ties use average percentile ranks.
         """
         if not np.isfinite(top_fraction) or not 0 < top_fraction <= 1:
             raise ValueError('top_fraction must be in (0, 1].')
@@ -226,7 +176,7 @@ class FactorBacktester:
         counts = selected.groupby('month').size().reindex(months, fill_value=0)
         if counts.eq(0).any():
             raise ValueError(f'No stocks selected in: {list(counts.index[counts.eq(0)].astype(str))}')
-        # Selection is completed BEFORE attaching future returns.
+        # Select stocks before joining future returns.
         holdings = selected.merge(self._returns, on=['ticker', 'month'], how='left', validate='one_to_one')
         holdings['observed'] = holdings['forward_return_1m'].notna()
         if missing_policy == 'strict' and not holdings['observed'].all():
@@ -250,7 +200,7 @@ class FactorBacktester:
         monthly.index = monthly.index + 1
         monthly.index.name = 'holding_month'
         monthly['wealth'] = (1 + monthly['gross_return']).cumprod(skipna=False)
-        # Include initial wealth 1 in the running peak (first-month losses count).
+        # Include initial wealth 1 when measuring drawdown.
         peak = monthly['wealth'].cummax(skipna=False).clip(lower=1.0)
         monthly['drawdown'] = monthly['wealth'] / peak - 1
         holdings = holdings.rename(columns={'month': 'formation_month'})
