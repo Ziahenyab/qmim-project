@@ -1,0 +1,19 @@
+# Core versions match the existing working course environment.
+pandas==2.2.3
+numpy==2.3.5
+pyarrow==26.0.1
+matplotlib==3.10.7
+openpyxl==3.1.5
+httpx==0.28.1
+wrds==3.5.0
+
+# Additional imports used by the project's notebooks.
+seaborn>=0.13,<0.14
+polars>=1,<2
+
+# Notebook execution and the project-local kernel.
+ipykernel==7.3.0
+jupyterlab==4.6.4
+
+# stock_level_data.ipynb also imports "pod", a separate local/private package.
+# It is intentionally not resolved to an unrelated public package named "pod".
