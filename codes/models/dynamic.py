@@ -17,13 +17,17 @@ Requires momentum.py in the same directory; pandas, numpy and pyarrow.
 from __future__ import annotations
 
 import argparse
+import sys
 import itertools
 from pathlib import Path
 from typing import Sequence
 import numpy as np
 import pandas as pd
 
-from momentum import (FACTORS, FACTOR_TAIL, VAL_START, VAL_END, TEST_START,
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from codes.models.momentum import (FACTORS, FACTOR_TAIL, VAL_START, VAL_END, TEST_START,
                       TEST_END, MOM_WINDOWS, find_input_file, load_stock_data,
                       load_team_monthly_data, find_team_data_dir, validate_stock_data,
                       construct_long_short_factors, returns_from_weights,

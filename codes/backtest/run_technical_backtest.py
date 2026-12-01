@@ -1,18 +1,28 @@
 """Run from a terminal:
-python run_technical_backtest.py --daily stock_daily.parquet --merged stock_signals_with_forward_returns.parquet
+python -m codes.backtest.run_technical_backtest --merged data/stock_signals_with_forward_returns.parquet
 
 Outputs four individual factor portfolios, not dynamic factor allocation.
 Parameters are fixed; no training, lambda fitting, or automatic strategy selection.
 """
 from pathlib import Path
 import argparse
+import sys
 import pandas as pd
-from technical_factors import low_volatility_factor
-from backtest import FactorBacktester
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from codes._paths import PROJECT_ROOT, find_merged_input, project_path
+from codes.additional_factors.technical_factors import low_volatility_factor
+from codes.backtest.backtest import FactorBacktester
 
 
-def run(daily_path, merged_path, output_dir='technical_outputs'):
-    output = Path(output_dir)
+def run(daily_path=None, merged_path=None, output_dir='output/backtest/technical'):
+    daily_path = project_path(daily_path) if daily_path is not None else (
+        PROJECT_ROOT / 'data' / 'stock_data_new' / 'stock_daily.parquet'
+    )
+    merged_path = find_merged_input(merged_path)
+    output = project_path(output_dir)
     output.mkdir(parents=True,exist_ok=True)
     daily = pd.read_parquet(daily_path, columns=['ticker','date','adj_close'])
     merged = pd.read_parquet(merged_path)
@@ -57,8 +67,8 @@ def run(daily_path, merged_path, output_dir='technical_outputs'):
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--daily',required=True,type=Path)
-    parser.add_argument('--merged',required=True,type=Path)
-    parser.add_argument('--output',default='technical_outputs',type=Path)
+    parser.add_argument('--daily',type=Path)
+    parser.add_argument('--merged',type=Path)
+    parser.add_argument('--output',default='output/backtest/technical',type=Path)
     args=parser.parse_args()
     run(args.daily,args.merged,args.output)

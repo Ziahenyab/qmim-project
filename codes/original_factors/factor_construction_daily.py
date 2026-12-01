@@ -182,7 +182,7 @@ def main() -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    project_root = Path(__file__).resolve().parents[1]
+    project_root = Path(__file__).resolve().parents[2]
     input_dir = project_root / "data" / "stock_data_new"
     output_dir = project_root / "data" / "factors"
     daily_path = input_dir / "stock_daily.parquet"

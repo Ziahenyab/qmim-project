@@ -3,7 +3,7 @@
 """Daily equity factor construction, converted from DailyConsturction(1).ipynb.
 
 Run from the project root:
-    python daily_factor_construction.py
+    python "codes/daily_factor_construction (1).py"
 
 Dependencies: numpy, pandas, pyarrow, matplotlib, ipython.
 Inputs (raw, not previously winsorized):
@@ -302,8 +302,9 @@ import pandas as pd
 from pathlib import Path
 from IPython.display import display
 
-STOCK_PATH = Path("data/stock_data_new/stock_daily.parquet")
-RAW_FACTOR_DIR = Path("data/factors")
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+STOCK_PATH = PROJECT_ROOT / "data" / "stock_data_new" / "stock_daily.parquet"
+RAW_FACTOR_DIR = PROJECT_ROOT / "data" / "factors"
 EXISTING_FACTOR_FILES = {
     "SIZE": RAW_FACTOR_DIR / "daily_size.parquet",
     "VALUE": RAW_FACTOR_DIR / "daily_value.parquet",
@@ -536,9 +537,7 @@ RISK_WINDOW = 10
 UMR_WINDOW = 20
 MIN_MARKET_STOCKS = 100
 
-DATA_PATH = Path(
-    "stock_daily.parquet"
-)
+DATA_PATH = STOCK_PATH
 
 # ============================================================
 # 2. Load Required Stock Data
@@ -1504,7 +1503,7 @@ from IPython.display import display
 
 # 1. Output directory
 
-OUTPUT_DIR = Path("data/factors/processed")
+OUTPUT_DIR = PROJECT_ROOT / "data" / "factors" / "processed"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # 2. Factor names and output filenames

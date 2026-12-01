@@ -6,7 +6,7 @@ import pandas as pd
 
 __all__ = ["construct_universe_base"]
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 def construct_universe_base(frequency: str = "daily") -> pd.DataFrame:

@@ -21,8 +21,14 @@ import argparse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
+import sys
 import numpy as np
 import pandas as pd
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from codes._paths import PROJECT_ROOT, find_merged_input, project_path
 
 FACTORS = ("Size", "Value", "Momentum")
 RULES = {"Size": ("size_mcap", True),
@@ -45,7 +51,7 @@ def find_input_file(path: str | None = None) -> Path:
         if not candidate.is_file():
             raise FileNotFoundError(f"No input file: {candidate}")
         return candidate
-    folders = [Path.cwd(), Path(__file__).resolve().parent,
+    folders = [PROJECT_ROOT / "data", PROJECT_ROOT, Path.cwd(), Path(__file__).resolve().parent,
                Path.home() / "Desktop" / "qmim project", Path.home() / "Desktop" / "QMIM PROJECT"]
     for folder in dict.fromkeys(p.resolve() for p in folders):
         if not folder.is_dir():
@@ -107,7 +113,7 @@ def find_team_data_dir(data_dir: str | None = None) -> Path:
     if data_dir:
         roots = [Path(data_dir).expanduser().resolve()]
     else:
-        roots = [Path.cwd(), Path(__file__).resolve().parent,
+        roots = [PROJECT_ROOT, Path.cwd(), Path(__file__).resolve().parent,
                  Path.home() / "Desktop" / "qmim project"]
     for root in dict.fromkeys(roots):
         for base in (root, root / "data"):

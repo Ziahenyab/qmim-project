@@ -38,12 +38,12 @@ same calendar month and at most --max-signal-age-days old.
 
 Examples
 --------
-  python factor_return.py --factor data/factors/daily_size.parquet \\
+  python -m codes.backtest.factor_return --factor data/factors/daily_size.parquet \\
       --returns data/returns/monthly_forward_return.parquet \\
       --universe data/universe/universe_base_monthly.parquet \\
       --direction low --method all --name Size
 
-  python factor_return.py --factor data/factors/daily_momentum.parquet \\
+  python -m codes.backtest.factor_return --factor data/factors/daily_momentum.parquet \\
       --returns data/returns/monthly_forward_return.parquet \\
       --universe data/universe/universe_base_monthly.parquet \\
       --direction high --method long_short_20 --name Momentum
@@ -54,10 +54,16 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import sys
 import warnings
 
 import numpy as np
 import pandas as pd
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from codes._paths import project_path
 
 METHODS = ("long_20", "long_short_20", "standardization")
 
@@ -353,10 +359,14 @@ def main() -> None:
     parser.add_argument("--method", choices=(*METHODS, "standardized", "all"), default="all")
     parser.add_argument("--direction", choices=("high", "low"), default="high")
     parser.add_argument("--name", default="Factor", help="Factor label for CSV outputs")
-    parser.add_argument("--output-dir", type=Path, default=Path("results_factor_returns"))
+    parser.add_argument("--output-dir", type=Path, default=Path("output/backtest/factor_returns"))
     parser.add_argument("--max-signal-age-days", type=int, default=7)
     parser.add_argument("--missing", choices=("strict", "observed"), default="strict")
     args = parser.parse_args()
+    args.factor = project_path(args.factor)
+    args.returns = project_path(args.returns)
+    args.universe = project_path(args.universe) if args.universe is not None else None
+    args.output_dir = project_path(args.output_dir)
     returns = _read_returns_file(args.returns)
     factor = load_monthly_factor_snapshot(args.factor, returns,
                                           max_signal_age_days=args.max_signal_age_days)
