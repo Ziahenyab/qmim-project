@@ -1,37 +1,7 @@
-"""Daily stock-level size, momentum, and value signals.
+"""Daily stock signals: date, ticker, value.
 
-Public functions accept pandas DataFrames and return ``date, ticker, value``,
-sorted by date and ticker. Outputs are stock characteristics, not long-short
-factor portfolio returns. Missing signals remain NaN.
-
-Size uses raw daily close times monthly shares. Momentum uses adjusted close
-at 21 and 252 prior observations. Value divides eligible monthly book equity
-by the same daily market-cap proxy. Monthly matching allows same-day snapshots.
-
-Importing this module performs no data loading, file checks, or path discovery.
-The caller is responsible for reading data and deciding when signals can trade.
-
-Example from a Python file in the same ``codes`` directory::
-
-    from factor_construction_daily import (
-        calculate_size, calculate_momentum, calculate_value,
-    )
-
-    size = calculate_size(stock_daily, stock_monthly)
-    momentum = calculate_momentum(stock_daily)
-    value = calculate_value(stock_daily, stock_monthly)
-
-From the project root, use ``from codes.factor_construction_daily import ...``.
-
-To calculate and save all three signals, run from the project root::
-
-    python codes/factor_construction_daily.py
-
-The script reads ``data/stock_data_new`` relative to this file's project root
-and writes ``daily_size.parquet``, ``daily_momentum.parquet``, and
-``daily_value.parquet`` under ``data/factors``. Each file contains all daily
-stock observations, including missing signals, ordered by ticker and date.
-See the notes at the end of this file for accepted data and calculation limits.
+Run this file to read data/stock_data_new and overwrite three daily files
+in data/factors. Importing the module performs no I/O.
 """
 
 import numpy as np
@@ -50,9 +20,6 @@ __all__ = [
 SHARES_MAX_AGE_DAYS = 65
 BOOK_MAX_AGE_DAYS = 450
 BOOK_TAG = "StockholdersEquity"
-
-
-# Input validation and monthly-to-daily alignment.
 
 
 def _prepare_daily(stock_daily: pd.DataFrame, required: list[str]) -> pd.DataFrame:
@@ -89,18 +56,12 @@ def _asof_monthly(
     cols: list[str],
     max_age_days: int,
 ) -> pd.DataFrame:
-    """Match each day to the latest snapshot on or before it, by ticker.
-
-    Observations should already be filtered to usable observations. Missing
-    observations are not events and therefore do not erase the previous valid
-    observation until its snapshot-age tolerance expires. A temporary row number
-    restores the original daily order after sorting and matching.
-    """
+    """Match the latest usable snapshot within max_age_days; allow same-day matches."""
     left = daily[["date", "ticker"]].copy()
     left["_row"] = np.arange(len(left))
     right = observations[["date", "ticker", *cols]].copy()
     right = right.rename(columns={"date": "snapshot_date"})
-    # merge_asof requires sorting by the time key globally, NOT ticker first.
+    # merge_asof requires global time ordering.
     left = left.sort_values(["date", "ticker"], kind="stable")
     right = right.sort_values(["snapshot_date", "ticker"], kind="stable")
     joined = pd.merge_asof(
@@ -116,9 +77,6 @@ def _output(daily: pd.DataFrame, signal: pd.Series | np.ndarray) -> pd.DataFrame
     result = daily[["date", "ticker"]].copy()
     result["value"] = np.asarray(signal, dtype=float)
     return result.sort_values(["date", "ticker"], kind="stable").reset_index(drop=True)
-
-
-# Shared market-cap calculation for size and value.
 
 
 def _daily_market_cap(
@@ -139,20 +97,12 @@ def _daily_market_cap(
     return daily, cap
 
 
-# Public signal functions.
-
-
 def calculate_size(
     stock_daily: pd.DataFrame,
     stock_monthly: pd.DataFrame,
     shares_max_age_days: int = SHARES_MAX_AGE_DAYS,
 ) -> pd.DataFrame:
-    """Return daily size: raw close times positive matched monthly shares.
-
-    Required fields: daily date/ticker/close; monthly
-    date/ticker/shares_outstanding. Shares snapshots may be at most
-    shares_max_age_days calendar days old. Same-day snapshots are allowed.
-    """
+    """Size = raw close times positive monthly shares, matched within the age limit."""
     daily, cap = _daily_market_cap(stock_daily, stock_monthly, shares_max_age_days)
     return _output(daily, cap)
 
@@ -162,14 +112,9 @@ def calculate_momentum(
     recent_lag: int = 21,
     old_lag: int = 252,
 ) -> pd.DataFrame:
-    """Daily 12-2-style momentum using 21/252 per-ticker trading observations.
+    """Momentum = adjusted price at lag 21 / lag 252 - 1 by default.
 
-    Uses adjusted close to account for splits/dividends, assuming the source
-    adjusted prices are prepared consistently. Calendar gaps may make ticker
-    observation counts differ from exchange trading-day counts.
-
-    Required daily fields: date, ticker, adj_close. Calendar-span checks remain
-    fixed to the default 21/252-observation design even if the lags are changed.
+    Lags count stock observations; calendar-span checks remain fixed.
     """
     if not 0 < recent_lag < old_lag:
         raise ValueError("Require 0 < recent_lag < old_lag")
@@ -180,8 +125,7 @@ def calculate_momentum(
     p_recent = by_ticker.shift(recent_lag)
     p_old = by_ticker.shift(old_lag)
     signal = (p_recent / p_old - 1).where((p_recent > 0) & (p_old > 0))
-    # Prevent suspensions / symbol-reuse gaps from silently turning the
-    # 252-observation lookback into a multi-year lookback.
+    # Reject unusually long/short calendar spans.
     date_old = daily["date"].groupby(daily["ticker"], sort=False).shift(old_lag)
     date_recent = daily["date"].groupby(daily["ticker"], sort=False).shift(recent_lag)
     old_span = (daily["date"] - date_old).dt.days
@@ -193,19 +137,14 @@ def calculate_momentum(
 def calculate_value(
     stock_daily: pd.DataFrame,
     stock_monthly: pd.DataFrame,
-    annual_only: bool = True,
+    annual_only: bool = False,
     shares_max_age_days: int = SHARES_MAX_AGE_DAYS,
     book_max_age_days: int = BOOK_MAX_AGE_DAYS,
 ) -> pd.DataFrame:
-    """Return daily B/M using StockholdersEquity from monthly snapshots.
+    """Value = eligible monthly StockholdersEquity / daily market cap.
 
-    annual_only=True: use 10-K observations only. Set False for both 10-K/10-Q
-    if your research design permits quarterly equity updates. Same-day monthly
-    snapshots are allowed, but the filing must precede the snapshot and day.
-
-    Required daily fields: date, ticker, close. Required monthly fields: date,
-    ticker, shares_outstanding, book_equity, be_filed, be_period_end, be_tag,
-    be_form. book_max_age_days limits the snapshot age, not the filing age.
+    Default accepts 10-K/10-Q; annual_only=True restricts to 10-K.
+    Filing must precede snapshot and signal; age limits apply to snapshots.
     """
     daily, cap = _daily_market_cap(stock_daily, stock_monthly, shares_max_age_days)
     monthly = _prepare_monthly(
@@ -230,20 +169,13 @@ def calculate_value(
     book_observations = monthly.loc[valid, ["date", "ticker", "book_equity", "be_filed"]]
     matched = _asof_monthly(daily, book_observations, ["book_equity", "be_filed"], book_max_age_days)
     book = matched["book_equity"]
-    # Explicit second check on the daily trading date.
     allowed = matched["be_filed"].lt(daily["date"].reset_index(drop=True))
     signal = (book / cap.reset_index(drop=True)).where(allowed & book.gt(0) & cap.gt(0))
     return _output(daily, signal)
 
 
 def main() -> None:
-    """Calculate all signals in ticker batches and save three Parquet files.
-
-    Each batch retains the full history of its tickers. No universe filter is
-    applied, and all calculation defaults (including annual-only value) remain
-    unchanged. Batching limits memory use without shortening momentum history.
-    Running again replaces the three output files.
-    """
+    """Save three daily signal files in ticker batches; overwrite existing files."""
     from contextlib import ExitStack
     from pathlib import Path
 
@@ -323,65 +255,14 @@ if __name__ == "__main__":
     main()
 
 
-# ---------------------------------------------------------------------------
-# Known data issues and accepted calculation limitations
-# ---------------------------------------------------------------------------
-# These limitations are documented for research transparency. They are not
-# corrected by this module, and the existing signal calculations are retained.
-#
-# 1. Corporate actions and share units:
-#    Raw daily close is multiplied by monthly shares without adjusting the
-#    intervening splits/reverse splits. A split within the month can therefore
-#    create artificial changes in size and B/M. Monthly shares also do not track
-#    daily issuance or repurchases. Any later split correction must verify the
-#    snapshot's share-unit basis and avoid adjusting it twice.
-#
-# 2. Point-in-time availability of shares:
-#    Polygon's historical ticker-reference queries do not establish that every
-#    share-count observation was public on the requested date. Filing-derived
-#    fields may be associated with a report-period date rather than the actual
-#    publication date. Matching a past month-end alone does not eliminate this
-#    upstream look-ahead risk; share counts have no availability timestamp here.
-#
-# 3. Historical security identity and universe eligibility:
-#    Matching uses ticker, not a permanent security identifier with effective
-#    dates. Ticker reuse and static CIK/company mappings can connect different
-#    issuers or attach incorrect accounting data to historical prices. The
-#    upstream security-type/exchange history and universe completeness have not
-#    been certified. Including inactive stocks alone is not a PIT guarantee.
-#
-# 4. Missing and nonpositive inputs:
-#    Shares and book equity are missing for some observations, particularly
-#    early share counts. Exclusions can change the sample non-randomly. Records
-#    failing the book-equity filters are removed before backward matching, so a
-#    newer negative-equity filing may leave an older positive value in use.
-#
-# 5. Snapshot age versus accounting age:
-#    BOOK_MAX_AGE_DAYS limits date minus snapshot_date, not date minus be_filed
-#    or be_period_end. A recent snapshot can repeat a much older filing. The
-#    65-day shares tolerance likewise measures snapshot age, not when the
-#    underlying share count was measured or first disclosed.
-#
-# 6. Monthly accounting updates and filing provenance:
-#    Book equity enters through month-end snapshots, not on its filing date.
-#    The default accepts only 10-K StockholdersEquity; it excludes quarterly
-#    updates and other equity definitions. These are retained design choices.
-#    The source workflow attempts to retain first-reported fiscal periods, but
-#    filing accession IDs, acceptance timestamps, and complete revision histories
-#    are not retained here, so as-reported provenance is not fully auditable.
-#
-# 7. Adjusted-price history and momentum windows:
-#    The source treatment of splits, cash dividends, spin-offs, symbol changes,
-#    and price-history revisions still requires an audit. Back-adjusted levels
-#    alone do not prove momentum look-ahead: a common scaling factor cancels in
-#    a price ratio. Momentum uses per-ticker observations, not a full exchange
-#    calendar. Its fixed calendar-span filters need separate review if callers
-#    choose lags other than 21 and 252.
-#
-# 8. Signal timing, universe filtering, and holding returns:
-#    Same-day snapshots and the day's close are allowed; these are after-close
-#    characteristics, not permission to trade at that same close. Callers must
-#    define executable trade timing, compute signals on full histories before
-#    applying formation-date in_universe, and handle delisting/acquisition
-#    proceeds and incomplete holding periods separately. This module constructs
-#    neither portfolio weights nor factor returns and fills no terminal returns.
+# Accepted data/calculation limits:
+# - Monthly shares do not adjust for intervening splits, issuance, or repurchases.
+# - Historical shares lack public-availability dates; upstream PIT is unverified.
+# - Ticker reuse/static CIK mappings can connect different issuers.
+# - Missing inputs affect coverage; filtered invalid snapshots can leave old values in use.
+# - Age limits measure snapshot age, not filing/publication age.
+# - Book equity updates at month-end, not filing day; default accepts 10-K/10-Q only.
+# - Filing accession IDs, acceptance times, and full revision histories are unavailable.
+# - Adjusted-price treatment of corporate actions/revisions still needs an audit.
+# - Momentum uses stock observations, with fixed calendar-span checks for 21/252 lags.
+# - Signals use closing data; callers define execution, universe, and terminal-return rules.
