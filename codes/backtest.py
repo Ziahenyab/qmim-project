@@ -2,7 +2,7 @@
 Dependencies: pip install pandas numpy matplotlib
 
 QUICK START (other modules can import this file):
-    from factor_backtest import FactorBacktester, backtest
+    from backtest import FactorBacktester, backtest
 
     # factors: ticker, date, factor_value (information known at month t end)
     # returns: ticker, date, forward_return_1m
@@ -140,7 +140,7 @@ class BacktestResult:
         import matplotlib.pyplot as plt
         if self.monthly['gross_return'].isna().any():
             raise ValueError('Unknown portfolio returns remain; plotting would bridge gaps.')
-        dates = self.monthly.index.to_date(how='end').normalize()
+        dates = self.monthly.index.to_timestamp(how='end').normalize()
         initial = dates[0] - pd.offsets.MonthEnd(1)
         x = pd.DatetimeIndex([initial, *dates])
         fig, axes = plt.subplots(2, 1, figsize=(10, 7), sharex=True)
