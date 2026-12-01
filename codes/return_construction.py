@@ -1,6 +1,6 @@
 """Calculate adjusted-close returns with entry one session after the signal.
 
-Run this file to save daily and calendar-month returns in ``data/return``.
+Run this file to save daily and calendar-month returns in ``data/returns``.
 """
 
 from numbers import Integral
@@ -112,7 +112,7 @@ def main() -> None:
 
     project_root = Path(__file__).resolve().parents[1]
     source = project_root / "data" / "stock_data_new" / "stock_daily.parquet"
-    output_dir = project_root / "data" / "return"
+    output_dir = project_root / "data" / "returns"
     if not source.is_file():
         raise FileNotFoundError(f"Missing input data: {source}")
 
