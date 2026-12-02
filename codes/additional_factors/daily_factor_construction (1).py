@@ -1,4 +1,3 @@
-import sys
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -61,6 +60,6 @@ def plot_distributions(f):
     fig.suptitle('Processed Daily Factor Distributions'); fig.tight_layout(); plt.show()
 
 if __name__ == '__main__':
-    final_factors = construct(*sys.argv[1:])
+    base = Path(__file__).resolve().parent
+    final_factors = construct(base/"stock_daily.parquet", base/"daily_size_signal.parquet", base/"daily_value_signal.parquet", base/"daily_momentum_signal.parquet", base/"data/factors/processed")
     plot_distributions(final_factors)
-
