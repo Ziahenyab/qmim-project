@@ -2,8 +2,9 @@
 
 | File | Purpose |
 | --- | --- |
+| `backtest_engine.py` | Daily/monthly Long–Short 20% engine using separate factor, return, and universe files. |
 | `backtest.py` | Monthly long-only, equal-weight stock backtest engine. |
-| `factor_return.py` | Factor portfolios from separate signal, return, and universe files. |
+| `../models/factor_return.py` | Alternative factor-portfolio construction functions. |
 | `run_technical_backtest.py` | Legacy four-factor runner, including low volatility. |
 | `run_backtest.ipynb` | Notebook entry point for the legacy runner. |
 | `backtest.ipynb`, `backtest(1).ipynb` | Earlier monthly stock backtests. |
@@ -12,13 +13,13 @@
 From the project root:
 
 ```bash
-python -m codes.backtest.factor_return --help
+python -m codes.models.factor_return --help
 python -m codes.backtest.run_technical_backtest --help
 ```
 
 ```python
 from codes.backtest.backtest import FactorBacktester, backtest
-from codes.backtest.factor_return import factor_return
+from codes.models.factor_return import factor_return
 ```
 
 Relative CLI data/output paths resolve from the project root. Notebooks locate
@@ -28,4 +29,38 @@ Default outputs go under `output/backtest/`.
 Legacy runners/notebooks require `stock_signals_with_forward_returns*.parquet`
 with their original merged schema. Place one in `data/` or set the input path;
 separate signal/return/universe files are not substituted automatically.
-Use `factor_return.py` for the existing separate files.
+Use `backtest_engine.py` for the existing separate files.
+
+## Unified engine
+
+```python
+from codes.backtest.backtest_engine import FactorBacktester
+
+engine = FactorBacktester(freq="daily", factor="daily_momentum.parquet")
+result = engine.run()
+print(result.metrics)
+result.plot()
+result.save("output/backtest/daily_momentum_base")
+
+monthly = FactorBacktester(freq="monthly", factor="monthly_momentum.parquet").run()
+```
+
+Defaults use `data/returns/{freq}_forward_return.parquet` and
+`data/universe/universe_base_{freq}.parquet`. Factor basenames resolve in
+`data/factors/`. Each input may instead be a DataFrame or explicit file path.
+
+Universe-excluded factor values become NaN before ranking. Each period buys
+the best 20% and shorts the worst 20%, with equal weights within each leg
+(+1/-1 budgets, gross exposure 2). Tail counts round down, with a minimum of
+one stock; ticker order breaks ties. Size uses `run(higher_is_better=False)`.
+
+`result.period_returns` is indexed by signal date and retains actual holding
+dates; `short_return` is the shorted stocks' return, so portfolio return is
+`long_return - short_return`. `result.holdings` records ranks and weights.
+Annualization uses 252/12 periods. Returns exclude costs and financing.
+
+Initial insufficient-history dates and incomplete terminal intervals are
+reported in metadata. Internal gaps remain unknown and block metrics/plots.
+Default `missing_policy="strict"` preserves unknown selected-stock returns;
+`"exclude"` reweights observed stocks separately in each leg. Base-universe
+membership uses future-return availability and is an ex-post sample filter.
