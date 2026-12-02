@@ -1,0 +1,30 @@
+{
+  "provider": "Kenneth R. French Data Library",
+  "source_page": "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html",
+  "processed_at_utc": "2026-12-01T20:52:31+00:00",
+  "return_units": "decimal (0.01 means 1%)",
+  "date_convention": "date is the REALIZED trading date/month, not the formation date",
+  "timing_warning": "Use month t-1 market returns as predictors for holding month t",
+  "datasets": {
+    "monthly": {
+      "url": "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/F-F_Research_Data_Factors_CSV.zip",
+      "raw_zip": "data/market_returns/source/F-F_Research_Data_Factors_CSV.zip",
+      "sha256": "b03d39e4bb253dda0f14893db3b78e64b40b8d6549a0fc0fd4111dae84c98618",
+      "zip_from_cache": false,
+      "csv": "data/market_returns/monthly_market_returns.csv",
+      "rows": 1203,
+      "first_date": "1926-07",
+      "last_date": "2026-09"
+    },
+    "daily": {
+      "url": "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/F-F_Research_Data_Factors_daily_CSV.zip",
+      "raw_zip": "data/market_returns/source/F-F_Research_Data_Factors_daily_CSV.zip",
+      "sha256": "96c23b88e651cbfff3740a53f8225e59ee39893371e96385a1d8125ec2cd9c89",
+      "zip_from_cache": false,
+      "csv": "data/market_returns/daily_market_returns.csv",
+      "rows": 26338,
+      "first_date": "1926-07-01",
+      "last_date": "2026-09-30"
+    }
+  }
+}
