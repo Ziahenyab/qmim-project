@@ -15,7 +15,12 @@ def construct_universe_base(frequency: str = "daily") -> pd.DataFrame:
         raise ValueError("frequency must be 'daily' or 'monthly'")
     source = PROJECT_ROOT / "data" / "returns" / f"{frequency}_forward_return.parquet"
     returns = pd.read_parquet(source, columns=["ticker", "date", "forward_return"])
-    returns["in_universe"] = returns["forward_return"].notna()
+    lower = -0.90
+    upper = 1.00 if frequency == "daily" else 2.00
+    returns["in_universe"] = (
+        returns["forward_return"].notna()
+        & returns["forward_return"].between(lower, upper)
+    )
     return returns[["ticker", "date", "in_universe"]].copy()
 
 
