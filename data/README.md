@@ -4,19 +4,17 @@
 
 | Folder | Contents |
 | --- | --- |
-| `stock_data_new/` | Current stock prices, monthly panels, share counts, and SEC book-equity data. Main input for factor construction. |
-| `stock_data/` | Earlier stock dataset and data preparation notebooks. |
-| `factors/` | Daily stock-level Size, Momentum, and Value signals; these are not portfolio returns. |
-| `returns/` | Daily and monthly forward stock returns. |
+| `stock_data/` | Current stock prices, monthly panels, share counts, and SEC book-equity data. Main input for factor construction. |
+| `factors/` | Daily/monthly stock-level Size, Momentum, and Value signals. |
+| `additional_factors/` | Daily Reversal, UMR, and volatility-ratio signals. |
+| `factor_returns/` | Daily/monthly long-short factor returns, dated by holding end. |
+| `returns/` | Daily/monthly forward and lagging stock returns. |
 | `universe/` | Daily and monthly base-universe flags. |
-| `AQR_data/` | AQR BAB and QMJ factor returns, daily and monthly, across U.S. and international markets. |
-| `scs/` | KNS *Shrinking the Cross-Section* daily/monthly U.S. market and characteristic-managed portfolio returns. |
-| `wrds/` | WRDS download notebook and download artifacts. |
-| `raw data requirement/` | Reference documents describing factor data requirements. |
+| `market_returns/` | Daily/monthly market returns, with original source archives. |
 
 ## Main stock inputs
 
-Files in `stock_data_new/`:
+Files in `stock_data/`:
 
 - `stock_daily.parquet`: daily prices, adjusted close, and trading volume.
 - `stock_monthly.parquet`: month-end prices, returns, shares, market cap, book equity, filing dates, and universe information.
@@ -29,7 +27,8 @@ Files in `stock_data_new/`:
 
 | Files | Columns |
 | --- | --- |
-| `factors/daily_size.parquet`, `daily_momentum.parquet`, `daily_value.parquet` | `date, ticker, value` |
+| `factors/{daily,monthly}_{size,momentum,value}.parquet` | `date, ticker, value` |
+| `factor_returns/{daily,monthly}_{size,momentum,value}_returns.parquet` | `date, factor_return` |
 | `returns/daily_forward_return.parquet`, `monthly_forward_return.parquet` | `date, ticker, holding_end, holding_begin, forward_return` |
 | `universe/universe_base_daily.parquet`, `universe_base_monthly.parquet` | `ticker, date, in_universe` |
 
@@ -41,8 +40,7 @@ Both return generation and universe construction use `data/returns/`.
 
 ## Sources and conventions
 
-AQR workbooks include definitions and source notes; use the `USA` column for U.S. returns. SCS files contain `rme`, `re_ew`, and 50 characteristic-managed return series. Returns are decimals: `0.01 = 1%`.
-
-Sources: [AQR BAB](https://www.aqr.com/insights/datasets/betting-against-beta-equity-factors-daily), [AQR QMJ](https://www.aqr.com/insights/datasets/quality-minus-junk-factors-daily), [SCS replication data](https://github.com/serhiykozak/SCS/tree/master/Data/Instruments).
+Returns are decimals: `0.01 = 1%`. Market returns come from the Kenneth R. French
+Data Library; raw archives and source metadata are retained in `market_returns/source/`.
 
 Stock data retain known identifier, share-count, split-adjustment, and filing-timing limitations; see the notes in `codes/original_factors/factor_construction_daily.py`.

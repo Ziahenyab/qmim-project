@@ -1,6 +1,6 @@
 """Daily stock signals: date, ticker, value.
 
-Run this file to read data/stock_data_new and overwrite three daily files
+Run this file to read data/stock_data and overwrite three daily files
 in data/factors. Importing the module performs no I/O.
 """
 
@@ -183,7 +183,7 @@ def main() -> None:
     import pyarrow.parquet as pq
 
     project_root = Path(__file__).resolve().parents[2]
-    input_dir = project_root / "data" / "stock_data_new"
+    input_dir = project_root / "data" / "stock_data"
     output_dir = project_root / "data" / "factors"
     daily_path = input_dir / "stock_daily.parquet"
     monthly_path = input_dir / "stock_monthly.parquet"

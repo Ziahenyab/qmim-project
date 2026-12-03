@@ -181,7 +181,7 @@ def main() -> None:
     import pyarrow.parquet as pq
 
     project_root = Path(__file__).resolve().parents[2]
-    source = project_root / "data" / "stock_data_new" / "stock_daily.parquet"
+    source = project_root / "data" / "stock_data" / "stock_daily.parquet"
     output_dir = project_root / "data" / "returns"
     if not source.is_file():
         raise FileNotFoundError(f"Missing input data: {source}")

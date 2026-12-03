@@ -1,4 +1,4 @@
-data/stock_data_new/stock_daily.parquet filter=lfs diff=lfs merge=lfs -text
+data/stock_data/stock_daily.parquet filter=lfs diff=lfs merge=lfs -text
 data/returns/daily_forward_return.parquet filter=lfs diff=lfs merge=lfs -text
 data/additional_factors/*.parquet filter=lfs diff=lfs merge=lfs -text
 data/returns/daily_lagging_return.parquet filter=lfs diff=lfs merge=lfs -text

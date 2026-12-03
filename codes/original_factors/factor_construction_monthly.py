@@ -60,7 +60,7 @@ def main() -> None:
     from pathlib import Path
 
     project_root = Path(__file__).resolve().parents[2]
-    source = project_root / "data" / "stock_data_new" / "stock_monthly.parquet"
+    source = project_root / "data" / "stock_data" / "stock_monthly.parquet"
     output_dir = project_root / "data" / "factors"
     monthly = pd.read_parquet(source, columns=[
         "date", "ticker", "market_cap", "adj_close", "book_equity", "be_filed",
