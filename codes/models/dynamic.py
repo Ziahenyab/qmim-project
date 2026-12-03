@@ -167,10 +167,12 @@ def _stock_scores(factor_values_list, weights, directions):
     return pd.Series(value, index=scores.index, name='value').reset_index()
 
 
-def dynamic_model(factor_returns_list, factor_values_list, M=12, *,
-                  mean_window=24, cov_window=36, lambda_=0.01, market_returns=None, market_info=None,
+def dynamic_model(factor_returns_list, factor_values_list, M=18, *,
+                  mean_window=24, cov_window=12, lambda_=0.1,
+                  market_returns=None, market_info=None,
                   directions=None,
                   fit_end, start, end, return_details=False):
+                      
     """Return date, ticker, value (composite stock scores, not stock weights).
 
     All dates fit_end/start/end use FORMATION months (YYYY-MM), inclusive.
