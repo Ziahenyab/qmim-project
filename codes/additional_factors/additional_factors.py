@@ -1,9 +1,3 @@
-"""Raw daily factors: date, ticker, value. No file I/O or winsorization.
-
-Compute on full stock history before universe filtering. Signals include
-today's close; optional formation_dates selects output dates after calculation.
-Missing/invalid required prices are not filled; incomplete history stays NaN.
-"""
 from __future__ import annotations
 
 from numbers import Integral
@@ -13,12 +7,9 @@ import pandas as pd
 
 __all__ = [
     "low_volatility_factor",
-    "reversal_5_factor",
-    "reversal_21_factor",
     "umr_factor",
     "volatility_ratio_factor",
 ]
-
 
 def _positive_int(value, name, minimum=1):
     if isinstance(value, bool) or not isinstance(value, Integral) or value < minimum:
@@ -71,13 +62,21 @@ def _daily_returns(d):
 def _output(d, value, formation_dates, calendar):
     result = d[["date", "ticker"]].copy()
     result["value"] = value.replace([np.inf, -np.inf], np.nan).astype(float)
+
+    g = result.groupby("date")["value"]
+    lower = g.transform("quantile", 0.01)
+    upper = g.transform("quantile", 0.99)
+    valid = g.transform("count") >= 100
+    result["value"] = result["value"].where(
+        ~valid, result["value"].clip(lower, upper))
+
     if formation_dates is not None:
         dates = _dates(formation_dates, "formation_dates")
         if not dates.isin(calendar).all():
             raise ValueError("Formation dates outside trading_calendar")
         result = result.loc[result["date"].isin(dates)]
-    return result.sort_values(["date", "ticker"], kind="stable").reset_index(drop=True)
 
+    return result.sort_values(["date", "ticker"], kind="stable").reset_index(drop=True)
 
 def low_volatility_factor(
     daily: pd.DataFrame, *, window=21, annualization=252,
@@ -95,29 +94,6 @@ def low_volatility_factor(
     volatility = returns.groupby(d["ticker"], sort=False).transform(
         lambda x: x.rolling(window, min_periods=window).std(ddof=1))
     return _output(d, -volatility * np.sqrt(annualization), formation_dates, calendar)
-
-
-def _reversal(daily, window, formation_dates, trading_calendar):
-    d, calendar = _prepare(daily, ["adj_close"], trading_calendar)
-    g = d.groupby("ticker", sort=False)
-    returns = d["adj_close"] / g["adj_close"].shift(window) - 1
-    consecutive = d["session_id"] - g["session_id"].shift(window) == window
-    value = -returns.where(consecutive & np.isfinite(returns))
-    return _output(d, value, formation_dates, calendar)
-
-
-def reversal_5_factor(
-    daily: pd.DataFrame, *, formation_dates=None, trading_calendar=None,
-) -> pd.DataFrame:
-    """Negative 5-session return; input: date, ticker, adj_close."""
-    return _reversal(daily, 5, formation_dates, trading_calendar)
-
-
-def reversal_21_factor(
-    daily: pd.DataFrame, *, formation_dates=None, trading_calendar=None,
-) -> pd.DataFrame:
-    """Negative 21-session return; input: date, ticker, adj_close."""
-    return _reversal(daily, 21, formation_dates, trading_calendar)
 
 
 def umr_factor(
