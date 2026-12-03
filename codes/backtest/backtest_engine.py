@@ -1,18 +1,10 @@
-"""Daily/monthly Long Short 20% backtests using separate prepared inputs.
+"""Daily/monthly equal-weight long-short backtests, before costs.
 
-Factor: date, ticker, value. 
-Universe: date, ticker, in_universe.
-Return: date, ticker, holding_begin, holding_end, forward_return.
-
-Dates are signal dates; P&L uses the supplied holding intervals, without shifts.
-Long/short budgets are +1/-1 (gross exposure 2), before costs and financing.
-
-    engine = FactorBacktester(freq="daily", factor="daily_momentum.parquet")
-    result = engine.run()
-    print(result.metrics)
-
-Basename inputs resolve within data/factors, data/returns, or data/universe.
-Other relative paths resolve from the project root. Importing performs no I/O.
+Inputs: factor(date, ticker, value); universe(date, ticker, in_universe);
+returns(date, ticker, holding_begin, holding_end, forward_return).
+Scores intersect the active universe by date/ticker. Missing selected returns
+are excluded and each observed leg is reweighted to +1/-1. Dates are signal
+dates; supplied holding intervals are used without another shift.
 """
 
 from __future__ import annotations
@@ -31,25 +23,27 @@ __all__ = ["FactorBacktester", "BacktestResult"]
 Input = pd.DataFrame | str | Path
 
 
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
 def _date_values(values, name: str, *, allow_missing: bool = False):
     dates = pd.to_datetime(values, errors="raise")
-    if dates.dt.tz is not None or not dates.equals(dates.dt.normalize()):
-        raise ValueError(f"{name} must contain timezone-naive dates without intraday times")
-    if not allow_missing and dates.isna().any():
-        raise ValueError(f"{name} cannot be missing")
+    _require(dates.dt.tz is None and dates.equals(dates.dt.normalize()),
+             f'{name} must contain timezone-naive dates at midnight')
+    _require(allow_missing or not dates.isna().any(), f'{name} cannot be missing')
     return dates
 
 
 def _keys(frame: pd.DataFrame) -> pd.DataFrame:
     frame["date"] = _date_values(frame["date"], "date")
     identifiers = frame["ticker"].unique()
-    if any(not isinstance(t, str) or not t or t != t.strip() for t in identifiers):
-        raise ValueError("ticker must contain nonempty strings without surrounding whitespace")
+    _require(not any((not isinstance(t, str) or not t or t != t.strip() for t in identifiers)),
+             'ticker must be nonempty, trimmed strings')
     frame["ticker"] = pd.Categorical(frame["ticker"])
-    if frame.duplicated(["date", "ticker"]).any():
-        raise ValueError("Duplicate date/ticker keys")
-    if frame.empty:
-        raise ValueError("Input data is empty")
+    _require(not frame.duplicated(['date', 'ticker']).any(), 'Duplicate date/ticker keys')
+    _require(not frame.empty, 'Input data is empty')
     return frame
 
 
@@ -65,13 +59,10 @@ class BacktestResult:
 
     def _complete_returns(self) -> pd.Series:
         returns = self.period_returns["gross_return"]
-        if returns.isna().any():
-            raise ValueError(
-                "Unknown portfolio returns remain. Inspect period_returns/status; "
-                "metrics and plots do not skip missing periods."
-            )
-        if returns.le(-1).any():
-            raise ValueError("Portfolio equity reaches zero or below; compounded metrics are undefined")
+        _require(not returns.isna().any(),
+                 'Unknown portfolio returns remain. Inspect period_returns/status; metrics and plots do not skip missing periods.')
+        _require(not returns.le(-1).any(),
+                 'Portfolio equity reaches zero or below; compounded metrics are undefined')
         return returns
 
     @property
@@ -133,19 +124,11 @@ class BacktestResult:
 
 
 class FactorBacktester:
-    """Mask by universe, rank signals, then evaluate equal-weight long/short legs."""
+    """Intersect signals with the active universe, then evaluate long/short legs."""
 
-    def __init__(
-        self,
-        freq: str = "daily",
-        factor: Input | None = None,
-        forward_return: Input | None = None,
-        universe: Input | None = None,
-        *,
-        data_dir: str | Path | None = None,
-    ):
-        if freq not in {"daily", "monthly"}:
-            raise ValueError("freq must be 'daily' or 'monthly'")
+    def __init__(self, freq="daily", factor=None, forward_return=None,
+                 universe=None, *, data_dir=None):
+        _require(freq in {'daily', 'monthly'}, "freq must be 'daily' or 'monthly'")
         self.freq = freq
         self.factor = factor
         self.data_dir = project_path(data_dir) if data_dir is not None else PROJECT_ROOT / "data"
@@ -158,23 +141,21 @@ class FactorBacktester:
         ]))
         self.universe = _keys(self._read(self._universe_source, ["date", "ticker", "in_universe"]))
         flags = self.universe["in_universe"]
-        if (flags.notna() & ~flags.isin([True, False, 0, 1])).any():
-            raise ValueError("in_universe must be Boolean or 0/1; missing flags are False")
+        _require(not (flags.notna() & ~flags.isin([True, False, 0, 1])).any(),
+                 'in_universe must be Boolean or 0/1; missing flags are False')
         self.universe["in_universe"] = flags.astype("boolean").fillna(False).astype(bool)
         r = self.forward_return
         r["forward_return"] = pd.to_numeric(r["forward_return"], errors="raise").astype(float)
-        if np.isinf(r["forward_return"]).any() or r["forward_return"].dropna().lt(-1).any():
-            raise ValueError("Stock forward returns must be finite or missing, and cannot be below -100%")
+        _require(not np.isinf(r['forward_return']).any() and (not r['forward_return'].dropna().lt(-1).any()),
+                 'Stock returns must be finite or missing, and >= -100%')
         for column in ("holding_begin", "holding_end"):
             r[column] = _date_values(r[column], column, allow_missing=True)
-        if (r["holding_begin"].notna() & r["holding_begin"].le(r["date"])).any():
-            raise ValueError("holding_begin must be after signal date")
-        if (r["holding_end"].notna() & (
-            r["holding_begin"].isna() | r["holding_end"].le(r["holding_begin"])
-        )).any():
-            raise ValueError("holding_end must be after holding_begin")
-        if r.groupby("date")[["holding_begin", "holding_end"]].nunique(dropna=False).gt(1).any().any():
-            raise ValueError("All stocks on one signal date must share the same holding interval")
+        _require(not (r['holding_begin'].notna() & r['holding_begin'].le(r['date'])).any(),
+                 'holding_begin must be after signal date')
+        _require(not (r['holding_end'].notna() & (r['holding_begin'].isna() | r['holding_end'].le(r['holding_begin']))).any(),
+                 'holding_end must be after holding_begin')
+        _require(not r.groupby('date')[['holding_begin', 'holding_end']].nunique(dropna=False).gt(1).any().any(),
+                 'Stocks on a date must share one holding interval')
         self._schedule = r[["date", "holding_begin", "holding_end"]].drop_duplicates("date").set_index("date").sort_index()
         self._check_frequency()
 
@@ -188,8 +169,7 @@ class FactorBacktester:
     def _read(source: pd.DataFrame | Path, columns: list[str]) -> pd.DataFrame:
         if isinstance(source, pd.DataFrame):
             absent = sorted(set(columns) - set(source.columns))
-            if absent:
-                raise ValueError(f"Missing columns: {absent}")
+            _require(not absent, f'Missing columns: {absent}')
             return source[columns].copy()
         return pd.read_parquet(source, columns=columns)
 
@@ -197,83 +177,61 @@ class FactorBacktester:
         schedule = self._schedule
         dates = pd.Series(schedule.index, index=schedule.index)
         if self.freq == "monthly":
-            if schedule.index.to_period("M").duplicated().any():
-                raise ValueError("Monthly returns need one signal date per calendar month")
+            _require(not schedule.index.to_period('M').duplicated().any(),
+                     'Monthly returns need one signal date per calendar month')
             for column, offset in (("holding_begin", 1), ("holding_end", 2)):
                 known = schedule[column].notna()
-                if not schedule.loc[known, column].dt.to_period("M").eq(
-                    dates.loc[known].dt.to_period("M") + offset
-                ).all():
-                    raise ValueError("Monthly intervals must follow the next-month/next-next-month convention")
+                _require(schedule.loc[known, column].dt.to_period('M').eq(dates.loc[known].dt.to_period('M') + offset).all(),
+                         'Monthly entry/exit must be in months t+1/t+2')
         else:
             for column, offset in (("holding_begin", 1), ("holding_end", 2)):
                 expected = dates.shift(-offset)
                 known = expected.notna() & schedule[column].notna()
-                if not schedule.loc[known, column].eq(expected.loc[known]).all():
-                    raise ValueError("Daily returns must use signal t, entry t+1, exit t+2")
+                _require(schedule.loc[known, column].eq(expected.loc[known]).all(),
+                         'Daily returns must use signal t, entry t+1, exit t+2')
         complete = schedule.dropna()
-        if complete.empty:
-            raise ValueError("No complete holding intervals")
-        if schedule.loc[:complete.index.max(), "holding_end"].isna().any():
-            raise ValueError("Unknown holding intervals inside the sample")
-        if (complete["holding_begin"].shift(-1) < complete["holding_end"]).any():
-            raise ValueError("Overlapping holding intervals cannot be compounded as consecutive periods")
+        _require(not complete.empty, 'No complete holding intervals')
+        _require(not schedule.loc[:complete.index.max(), 'holding_end'].isna().any(),
+                 'Unknown holding intervals inside the sample')
         next_begin = complete["holding_begin"].shift(-1)
-        if (next_begin.notna() & next_begin.ne(complete["holding_end"])).any():
-            raise ValueError("Holding intervals must be consecutive; missing periods cannot be skipped")
+        _require(not (next_begin.notna() & next_begin.ne(complete['holding_end'])).any(),
+                 'Holding intervals must be consecutive')
 
     def mask_factors(self, factor: Input | None = None) -> pd.DataFrame:
-        """Return date/ticker/value/in_universe, with excluded values set to NaN."""
+        """Return valid scores intersected with active universe by date and ticker."""
         factor = self.factor if factor is None else factor
-        if factor is None:
-            raise ValueError("Provide factor in the constructor or run()")
-        source = self._source(factor, "factors")
-        frame = _keys(self._read(source, ["date", "ticker", "value"]))
+        _require(factor is not None, 'Provide factor in the constructor or run()')
+        frame = _keys(self._read(self._source(factor, "factors"), ["date", "ticker", "value"]))
         frame["value"] = pd.to_numeric(frame["value"], errors="raise").astype(float)
-        if np.isinf(frame["value"]).any():
-            raise ValueError("Factor values must be finite or missing")
+        _require(not np.isinf(frame['value']).any(), 'Factor values must be finite or missing')
         dates = pd.DatetimeIndex(frame["date"].unique())
-        if self.freq == "monthly" and dates.to_period("M").duplicated().any():
-            raise ValueError("Use monthly factor signals with monthly frequency")
-        if not dates.isin(self._schedule.index).all():
-            raise ValueError("Factor signal dates must match the return calendar exactly")
-        frame = frame.merge(self.universe, on=["date", "ticker"], how="left", validate="one_to_one")
-        frame["in_universe"] = frame["in_universe"].astype("boolean").fillna(False).astype(bool)
-        frame["value"] = frame["value"].where(frame["in_universe"])
+        _require(not self.freq == 'monthly' or not dates.to_period('M').duplicated().any(),
+                 'Use monthly factor signals with monthly frequency')
+        _require(dates.isin(self._schedule.index).all(),
+                 'Factor signal dates must match the return calendar exactly')
+        signal_start, signal_end = frame["date"].min(), frame["date"].max()
+        active_universe = self.universe.loc[self.universe["in_universe"]]
+        frame = frame.merge(active_universe, on=["date", "ticker"], how="inner", validate="one_to_one")
+        frame = frame.loc[frame["value"].notna()].copy()
+        # Preserve the original signal range so missing dates inside it stay visible.
+        frame.attrs["signal_start"] = signal_start
+        frame.attrs["signal_end"] = signal_end
         return frame
 
-    def run(
-        self,
-        factor: Input | None = None,
-        *,
-        higher_is_better: bool = True,
-        top_fraction: float = 0.20,
-        min_stocks: int = 5,
-        missing_policy: str = "strict",
-        annual_risk_free_rate: float = 0.0,
-        name: str | None = None,
-        start: str | None = None,
-        end: str | None = None,
-    ) -> BacktestResult:
-        """Backtest both tails. start/end bound signal dates; internal gaps remain NaN.
-
-        Tail count is max(1, floor(valid stocks * top_fraction)); ticker breaks ties.
-        strict keeps a period unknown if any selected return is missing. exclude
-        reweights observed stocks within each leg, retaining +1/-1 budgets.
-        """
-        if not isinstance(higher_is_better, (bool, np.bool_)):
-            raise ValueError("higher_is_better must be Boolean")
-        if not np.isfinite(top_fraction) or not 0 < top_fraction <= 0.5:
-            raise ValueError("top_fraction must be in (0, 0.5]")
-        if not isinstance(min_stocks, int) or isinstance(min_stocks, bool) or min_stocks < 2:
-            raise ValueError("min_stocks must be an integer >= 2")
-        if missing_policy not in {"strict", "exclude"}:
-            raise ValueError("missing_policy must be 'strict' or 'exclude'")
-        if not np.isfinite(annual_risk_free_rate) or annual_risk_free_rate <= -1:
-            raise ValueError("annual_risk_free_rate must be finite and greater than -1")
+    def run(self, factor=None, *, higher_is_better=True, top_fraction=0.20,
+            min_stocks=5, missing_policy="exclude", annual_risk_free_rate=0.0,
+            name=None, start=None, end=None) -> BacktestResult:
+        """Rank both tails; start/end bound signal dates, missing periods remain NaN."""
+        _require(isinstance(higher_is_better, (bool, np.bool_)), 'higher_is_better must be Boolean')
+        _require(np.isfinite(top_fraction) and 0 < top_fraction <= 0.5, 'top_fraction must be in (0, 0.5]')
+        _require(isinstance(min_stocks, int) and (not isinstance(min_stocks, bool)) and (not min_stocks < 2),
+                 'min_stocks must be an integer >= 2')
+        _require(not missing_policy != 'exclude', "Only missing_policy='exclude' is supported")
+        _require(np.isfinite(annual_risk_free_rate) and (not annual_risk_free_rate <= -1),
+                 'annual_risk_free_rate must be finite and greater than -1')
         masked = self.mask_factors(factor)
         dates = self._schedule.index
-        dates = dates[(dates >= masked["date"].min()) & (dates <= masked["date"].max())]
+        dates = dates[(dates >= masked.attrs["signal_start"]) & (dates <= masked.attrs["signal_end"])]
         if start is not None:
             dates = dates[dates >= pd.Timestamp(start)]
         if end is not None:
@@ -281,16 +239,13 @@ class FactorBacktester:
             dates = dates[dates <= upper]
         incomplete = dates[self._schedule.loc[dates, "holding_end"].isna()]
         dates = dates.difference(incomplete).sort_values()
-        if dates.empty:
-            raise ValueError("No complete holding periods in the requested range")
+        _require(not dates.empty, 'No complete holding periods in the requested range')
         counts = masked.groupby("date")["value"].count().reindex(dates, fill_value=0)
         ready = np.flatnonzero(counts.to_numpy() >= min_stocks)
-        if not len(ready):
-            raise ValueError("No dates have enough valid factors after universe masking")
+        _require(len(ready), 'No dates have enough valid factors after universe masking')
         warmup, dates = dates[:ready[0]], dates[ready[0]:]
-        signals = masked.loc[masked["date"].isin(dates) & masked["value"].notna()].copy()
-        del masked
-        signals = signals.sort_values(["ticker", "date"], kind="stable")
+        signals = masked.loc[masked["date"].isin(dates)].sort_values(
+            ["ticker", "date"], kind="stable").copy()
         groups = signals.groupby("date", sort=False)
         n = groups["value"].transform("size")
         k = np.floor(n * top_fraction).clip(lower=1)
@@ -304,30 +259,24 @@ class FactorBacktester:
             self.forward_return[["date", "ticker", "forward_return"]],
             on=["date", "ticker"], how="left", validate="one_to_one",
         )
-        del signals
         for column in ("holding_begin", "holding_end"):
             holdings[column] = holdings["date"].map(self._schedule[column])
         holdings["observed"] = holdings["forward_return"].notna()
-        holdings["effective_weight"] = holdings["target_weight"]
-        if missing_policy == "exclude":
-            observed = holdings.groupby(["date", "side"])["observed"].transform("sum")
-            sign = np.where(holdings["side"].eq("long"), 1.0, -1.0)
-            holdings["effective_weight"] = np.where(
-                holdings["observed"], sign / observed.replace(0, np.nan), 0.0,
-            )
-            if not holdings["observed"].all():
-                warnings.warn("Missing selected returns excluded and leg weights rescaled; inspect coverage.", stacklevel=2)
-        holdings["contribution"] = holdings["effective_weight"] * holdings["forward_return"]
+        observed = holdings.groupby(["date", "side"])["observed"].transform("sum")
+        sign = np.where(holdings["side"].eq("long"), 1.0, -1.0)
+        holdings["effective_weight"] = np.where(
+            holdings["observed"], sign / observed.replace(0, np.nan), 0.0,
+        )
+        if not holdings["observed"].all():
+            warnings.warn("Missing selected returns excluded and leg weights rescaled; inspect coverage.", stacklevel=2)
+        holdings["contribution"] = holdings["effective_weight"] * holdings["forward_return"].fillna(0.0)
         periods = self._schedule.loc[dates].copy()
         periods["eligible_stocks"] = counts.reindex(dates)
         for side in ("long", "short"):
             leg = holdings.loc[holdings["side"].eq(side)].groupby("date")
             periods[f"{side}_selected"] = leg.size().reindex(dates, fill_value=0)
             periods[f"{side}_observed"] = leg["observed"].sum().reindex(dates, fill_value=0)
-            leg_return = leg["forward_return"].mean().reindex(dates)
-            if missing_policy == "strict":
-                leg_return = leg_return.where(periods[f"{side}_observed"].eq(periods[f"{side}_selected"]))
-            periods[f"{side}_return"] = leg_return
+            periods[f"{side}_return"] = leg["forward_return"].mean().reindex(dates)
         periods["gross_return"] = periods["long_return"] - periods["short_return"]
         periods["selected_stocks"] = periods["long_selected"] + periods["short_selected"]
         periods["observed_stocks"] = periods["long_observed"] + periods["short_observed"]
@@ -352,6 +301,7 @@ class FactorBacktester:
             "gross_only": True, "factor_source": self._description(self._source(chosen, "factors")),
             "return_source": self._description(self._return_source),
             "universe_source": self._description(self._universe_source),
+            "selection_rule": "valid scores intersected with active universe on date/ticker",
             "universe_rule": "forward-return availability (ex post)" if self._default_universe else "supplied membership",
             "excluded_warmup_dates": [str(d.date()) for d in warmup],
             "excluded_incomplete_dates": [str(d.date()) for d in incomplete],
