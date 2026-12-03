@@ -24,3 +24,9 @@ __pycache__/
 .idea/
 *.swp
 *~
+
+# Augmented pipeline generated outputs
+/output/
+/data/factor_returns_daily_winsorized/
+/data/returns/daily_forward_return_winsorized.parquet
+/data/returns/winsor_5sigma_*
