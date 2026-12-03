@@ -9,7 +9,7 @@ def mom_model(factor_returns_list, factor_values_list, M,
     """Return a DataFrame with columns date, ticker, value.
 
     Both lists contain DataFrames in the same factor order:
-    returns: date, return (or long_short_20_return), dated by formation month.
+    returns: date, factor_return; date is the actual holding-end date.
     values: date, ticker, value.
     M: lookback in months.
     standardization: True = demeaned momentum; False = raw momentum.
@@ -31,15 +31,17 @@ def mom_model(factor_returns_list, factor_values_list, M,
         raise ValueError("Provide one direction (+1 or -1) per factor.")
 
     # 1. Align factor returns and stock signals by date and ticker.
-    returns, signals = [], []
+    returns, availability, signals = [], [], []
     for i, (ret, raw) in enumerate(zip(factor_returns_list, factor_values_list)):
-        if list(ret.columns) not in (["date", "return"], ["date", "long_short_20_return"]):
-            raise ValueError(f"Invalid return columns for factor {i}.")
-        month = pd.to_datetime(ret["date"]).dt.to_period("M")
+        if not {"date", "factor_return"}.issubset(ret.columns):
+            raise ValueError(f"Expected date, factor_return for factor {i} (holding-end dated).")
+        end = pd.to_datetime(ret["date"]).dt.normalize()
+        month = end.dt.to_period("M")
         if month.isna().any() or month.duplicated().any():
-            raise ValueError(f"Invalid or duplicate return months for factor {i}.")
-        r = pd.to_numeric(ret.iloc[:, 1]).replace([np.inf, -np.inf], np.nan)
+            raise ValueError(f"Invalid or duplicate holding-end months for factor {i}.")
+        r = pd.to_numeric(ret["factor_return"]).replace([np.inf, -np.inf], np.nan)
         returns.append(pd.Series(r.to_numpy(), index=month, name=i))
+        availability.append(pd.Series(end.to_numpy(), index=month, name=i))
 
         s = raw[["date", "ticker", "value"]].copy()
         s["date"] = pd.to_datetime(s["date"]).dt.normalize()
@@ -62,7 +64,14 @@ def mom_model(factor_returns_list, factor_values_list, M,
     # 2. Compute momentum weights using fully realized forward returns.
     calendar = pd.period_range(min(returns.index.min(), months.min()),
                                max(returns.index.max(), months.max()), freq="M")
-    history = returns.reindex(calendar).shift(2)
+    # The new series is already indexed by the month in which returns become known.
+    # At formation month t, returns ending in t can be used if already realized.
+    history = returns.reindex(calendar)
+    ends = pd.concat(availability, axis=1).reindex(calendar)
+    snapshots = pd.Series(dates.unique(), index=dates.unique().to_period("M"))
+    asof = pd.Series(calendar.to_timestamp("M"), index=calendar)
+    asof.update(snapshots.reindex(calendar))
+    history = history.where(ends.le(asof, axis=0))
     momentum = (1 + history).rolling(M).apply(np.prod, raw=True) - 1
     momentum = momentum.replace([np.inf, -np.inf], np.nan)
     if standardization:
@@ -95,8 +104,8 @@ if __name__ == "__main__":
     if directions is None:
         directions = [-1 if f == "size" else 1 for f in args.factors]
 
-    factor_returns = [pd.read_csv(root / "data/factor_returns" /
-                                  f"{f}_long_short_20_returns.csv")
+    factor_returns = [pd.read_parquet(root / "data/factor_returns" /
+                                      f"monthly_{f}_returns.parquet")
                       for f in args.factors]
     factor_values = [pd.read_parquet(root / "data/factors" / f"monthly_{f}.parquet")
                      for f in args.factors]

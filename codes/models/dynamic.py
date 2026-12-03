@@ -1,8 +1,9 @@
 """Regularized dynamic factor timing; model only, no hyperparameter search.
 
-All monthly factor returns and output scores are dated by formation month.
+Input factor returns are dated by actual holding_end; output scores use formation dates.
 For a holding month t, form scores at the end of t-1. Monthly forward returns
-formed in month s are known by month s+2 (or their exact holding_end).
+formed in month s exit in month s+2. Internally restore formation months and
+check exact holding-end dates before using each realized return.
 Momentum and both estimation windows use monthly factor returns.
 """
 import numpy as np
@@ -14,26 +15,17 @@ def _positive_int(n, name, minimum=1):
         raise ValueError(f'{name} must be an integer >= {minimum}.')
 
 
-def _return_column(df):
-    for col in ('return', 'long_short_20_return'):
-        if col in df:
-            return col
-    raise ValueError('Expected return or long_short_20_return.')
-
-
-def _monthly_returns(frames, calendar, formation_dates):
+def _monthly_returns(frames, calendar):
     returns, ends = [], []
     for i, df in enumerate(frames):
-        date = pd.to_datetime(df['date']).dt.normalize()
-        month = date.dt.to_period('M')
+        if not {'date', 'factor_return'}.issubset(df.columns):
+            raise ValueError('Expected date, factor_return (holding-end dated).')
+        end = pd.to_datetime(df['date']).dt.normalize()
+        # Project schedule: formation s -> entry s+1 -> exit s+2.
+        month = end.dt.to_period('M') - 2
         if month.isna().any() or month.duplicated().any():
             raise ValueError(f'Invalid or duplicate monthly dates for factor {i}.')
-        r = pd.to_numeric(df[_return_column(df)]).replace([np.inf, -np.inf], np.nan)
-        # The project's monthly forward return exits in formation month + 2.
-        end = (pd.to_datetime(df['holding_end']).dt.normalize() if 'holding_end' in df
-               else (month + 2).map(formation_dates).fillna((month + 2).dt.to_timestamp('M')))
-        if (end.notna() & (end <= date)).any():
-            raise ValueError('holding_end must follow formation date.')
+        r = pd.to_numeric(df['factor_return']).replace([np.inf, -np.inf], np.nan)
         returns.append(pd.Series(r.to_numpy(), index=month, name=i))
         ends.append(pd.Series(end.to_numpy(), index=month, name=i))
     return (pd.concat(returns, axis=1).reindex(calendar),
@@ -168,11 +160,9 @@ def _stock_scores(factor_values_list, weights, directions):
 
 
 def dynamic_model(factor_returns_list, factor_values_list, M=18, *,
-                  mean_window=24, cov_window=12, lambda_=0.1,
-                  market_returns=None, market_info=None,
+                  mean_window=24, cov_window=12, lambda_=0.1, market_returns=None, market_info=None,
                   directions=None,
                   fit_end, start, end, return_details=False):
-                      
     """Return date, ticker, value (composite stock scores, not stock weights).
 
     All dates fit_end/start/end use FORMATION months (YYYY-MM), inclusive.
@@ -194,7 +184,8 @@ def dynamic_model(factor_returns_list, factor_values_list, M=18, *,
     fit_month, first, last = [pd.Period(x, freq='M') for x in (fit_end, start, end)]
     if not fit_month <= first <= last:
         raise ValueError('Require fit_end <= start <= end.')
-    earliest = min(pd.to_datetime(df['date']).min().to_period('M') for df in factor_returns_list)
+    earliest = min(pd.to_datetime(df['date']).min().to_period('M') - 2
+                   for df in factor_returns_list)
     if fit_month < earliest:
         raise ValueError('fit_end precedes factor return history.')
     calendar = pd.period_range(earliest, last, freq='M')
@@ -204,12 +195,9 @@ def dynamic_model(factor_returns_list, factor_values_list, M=18, *,
     if dates.isna().any() or dates.dt.to_period('M').duplicated().any():
         raise ValueError('Use one consistent stock snapshot date per month.')
     snapshots = dates.groupby(dates.dt.to_period('M')).max()
-    ret_dates = pd.concat([pd.to_datetime(df['date']).dt.normalize()
-                           for df in factor_returns_list])
     formation_dates = pd.Series(calendar.to_timestamp('M'), index=calendar)
-    formation_dates.update(ret_dates.groupby(ret_dates.dt.to_period('M')).max().reindex(calendar))
     formation_dates.update(snapshots.reindex(calendar))
-    f, availability = _monthly_returns(factor_returns_list, calendar, formation_dates)
+    f, availability = _monthly_returns(factor_returns_list, calendar)
     R, z, b0, names = _design(f, availability, formation_dates, M, market_returns, market_info)
     b, mean_first, cov_first, train_last = _fit(
         z, availability, calendar, formation_dates.loc[fit_month], mean_window, cov_window, lambda_, b0)
@@ -250,7 +238,7 @@ if __name__ == '__main__':
     parser.add_argument('--market-info', type=Path)
     args = parser.parse_args()
     data = args.data_dir
-    returns = [pd.read_csv(data/'factor_returns'/f'{f}_long_short_20_returns.csv') for f in args.factors]
+    returns = [pd.read_parquet(data/'factor_returns'/f'monthly_{f}_returns.parquet') for f in args.factors]
     values = [pd.read_parquet(data/'factors'/f'monthly_{f}.parquet') for f in args.factors]
     directions = args.directions if args.directions is not None else [-1 if f == 'size' else 1 for f in args.factors]
     market = pd.read_csv(args.market_returns or data/'market_returns'/'monthly_market_returns.csv')
