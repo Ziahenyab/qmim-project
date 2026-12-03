@@ -1,294 +1,341 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""QMIM | Dynamic mean-variance factor timing on TEAM modular data.
+"""Regularized dynamic factor timing, with lagged market information.
 
-Stocks are long-short within each of Size/Value/Momentum. Allocation across
-these three sleeves solves the quadratic objective directly, constrained to
-nonnegative factor-sleeve weights summing to 1. Momentum-only is separate.
+Inputs match mom_model: ordered lists of factor returns and stock values.
+Factor returns are FORWARD returns labelled by formation month, available
+two months later by default. Market returns are CALENDAR-month realized
+returns and use a ONE-month lag instead. Extra market information must be
+dated by public availability, not the economic observation period.
 
-Inputs (monthly backtest): three DAILY factors + MONTHLY forward returns.
-`daily_forward_return.parquet` is reserved for future DAILY rebalancing work.
-Monthly universe in data/universe is REQUIRED and applied before factor ranking.
-Daily universe is not used in monthly P&L.
+R stacks diagonal blocks: constant, factor momentum, low volatility, and
+each market predictor. z=R f; b=solve(cov(z)+lambda I, mean(z)+lambda b0).
+Factor weights R.T b are normalized by their absolute sum, preserving signs.
+Stock output uses the teammate's weighted cross-sectional z-score signals.
+Default output normalizes these combined STOCK values to unit gross exposure;
+output_kind='score' instead matches the teammate's unnormalized engine scores.
+These stock signals are not the underlying equal-weight factor sleeves:
+their realized stock P&L need not equal the factor-portfolio diagnostics.
 
-Run: python dynamic.py --data-dir .
-Requires momentum.py in the same directory; pandas, numpy and pyarrow.
+Training ends before Validation (default 2023-01 through 2024-06). Lambda
+is selected on Validation factor-portfolio return/volatility, with b frozen
+at Validation start. Test starts 2024-09, b refitted using information then
+available and frozen for Test. Both splits remain configurable.
+Only returns fully realized before 2025 are used. Optional holding_end in
+factor return inputs gives exact availability; otherwise a conservative
+formation-month+2 month-END assumption applies. Test performance is not used
+for selection. No transaction, financing, or borrow costs are included.
 """
-from __future__ import annotations
-
-import argparse
-import sys
-import itertools
 from pathlib import Path
-from typing import Sequence
+import argparse
+import json
 import numpy as np
 import pandas as pd
 
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-from codes.models.momentum import (FACTORS, FACTOR_TAIL, VAL_START, VAL_END, TEST_START,
-                      TEST_END, MOM_WINDOWS, find_input_file, load_stock_data,
-                      load_team_monthly_data, find_team_data_dir, validate_stock_data,
-                      construct_long_short_factors, returns_from_weights,
-                      equal_weight_returns, performance, combine_stock_signals)
-
-COV_WINDOWS = (24, 36)
-MU_WINDOWS = (12, 24)
-LAMBDAS = (0.001, 0.01, 0.1)
-BETA = 0.5  # fixed before all grids, NOT optimized on Validation
-W0 = np.ones(3)/3
+CUTOFF = pd.Timestamp('2025-01-01')
+TEST_START = pd.Period('2024-09', freq='M')
 
 
-def solve_direct_weights(mu: np.ndarray, covariance: np.ndarray, lambda_: float,
-                         reference: np.ndarray = W0) -> np.ndarray:
-    """Exactly solve max w'mu - .5w'Sigma w -.5 lambda||w-w0||²,
-    over w>=0, sum(w)=1 using the seven simplex faces and KKT systems.
-    """
-    mu = np.asarray(mu, dtype=float).reshape(-1)
-    covariance = np.asarray(covariance, dtype=float)
-    reference = np.asarray(reference, dtype=float)
-    if mu.shape != (3,) or covariance.shape != (3,3) or reference.shape != (3,):
-        raise ValueError("Expected mu 3-vector, covariance 3x3, reference 3-vector")
-    if lambda_ <= 0 or not np.isfinite(mu).all() or not np.isfinite(covariance).all():
-        raise ValueError("lambda must be positive and inputs finite")
-    if (reference < 0).any() or not np.isclose(reference.sum(), 1):
-        raise ValueError("reference must be a probability/simplex weight vector")
-    covariance = 0.5 * (covariance + covariance.T)
-    A = covariance + lambda_ * np.eye(3)
-    q = mu + lambda_ * reference
-    candidates = []
-    for n in (1,2,3):
-        for support in itertools.combinations(range(3), n):
-            ix = list(support)
-            A_face = A[np.ix_(ix, ix)]
-            kkt = np.block([[A_face, np.ones((n,1))],
-                            [np.ones((1,n)), np.zeros((1,1))]])
-            try:
-                sol = np.linalg.solve(kkt, np.r_[q[ix], 1.0])
-            except np.linalg.LinAlgError:
+def _positive_int(x, name, minimum=1):
+    if isinstance(x, bool) or not isinstance(x, (int, np.integer)) or x < minimum:
+        raise ValueError(f'{name} must be an integer >= {minimum}.')
+
+
+def _returns(factor_returns_list):
+    if not isinstance(factor_returns_list, list) or not factor_returns_list:
+        raise ValueError('Provide a nonempty list of factor-return DataFrames.')
+    frames, ends = [], []
+    for i, df in enumerate(factor_returns_list):
+        if not isinstance(df, pd.DataFrame) or 'date' not in df:
+            raise ValueError(f'Invalid factor return input {i}.')
+        col = 'return' if 'return' in df else 'long_short_20_return'
+        if col not in df:
+            raise ValueError(f'Missing return column for factor {i}.')
+        dates = pd.to_datetime(df['date'], errors='raise')
+        # Discard prohibited years BEFORE using their return values.
+        keep = dates.lt(CUTOFF)
+        month = dates.loc[keep].dt.to_period('M')
+        if month.isna().any() or month.duplicated().any():
+            raise ValueError(f'Invalid or duplicate months for factor {i}.')
+        r = pd.to_numeric(df.loc[keep, col], errors='raise').to_numpy(dtype=float, copy=True)
+        end = (pd.to_datetime(df.loc[keep, 'holding_end'], errors='raise').to_numpy()
+               if 'holding_end' in df else (pd.PeriodIndex(month) + 2).to_timestamp('M').to_numpy())
+        end = pd.DatetimeIndex(end)
+        if end.isna().any() or (end.to_period('M') <= pd.PeriodIndex(month)).any():
+            raise ValueError('holding_end must be nonmissing and after formation month.')
+        usable = end < CUTOFF
+        # NaNs denote unavailable/prohibited outcomes; never fill with zero.
+        r[~usable | ~np.isfinite(r)] = np.nan
+        frames.append(pd.Series(r, index=month, name=i))
+        ends.append(pd.Series(end, index=month, name=i))
+    f = pd.concat(frames, axis=1).sort_index()
+    availability = pd.concat(ends, axis=1).sort_index()
+    if f.empty:
+        raise ValueError('No pre-2025 factor data.')
+    calendar = pd.period_range(f.index.min(), '2024-12', freq='M')
+    return f.reindex(calendar), availability.reindex(calendar)
+
+
+def _cross_z(x):
+    sd = x.std(axis=1, ddof=0, skipna=False)
+    z = x.sub(x.mean(axis=1, skipna=False), axis=0).div(sd.where(sd > 1e-12), axis=0)
+    z.loc[sd.le(1e-12)] = 0.0
+    return z
+
+
+def _market_predictors(calendar, market_returns=None, market_info=None, min_history=12):
+    parts = []
+    for frame, kind in ((market_returns, 'returns'), (market_info, 'info')):
+        if frame is None:
+            continue
+        date_col = 'available_date' if 'available_date' in frame else 'date'
+        if date_col not in frame:
+            raise ValueError('Market input requires date or available_date.')
+        columns = ['market_return'] if kind == 'returns' else [
+            c for c in frame.columns if c not in ('date', 'available_date')]
+        if not columns or any(c not in frame for c in columns):
+            raise ValueError('Market input has no predictor columns.')
+        s = frame.copy()
+        s['_known'] = pd.to_datetime(s[date_col], errors='raise')
+        s = s.loc[s['_known'].lt(CUTOFF)].sort_values('_known')
+        if s.empty:
+            raise ValueError('No pre-2025 market information.')
+        if s['_known'].isna().any() or s['_known'].duplicated().any():
+            raise ValueError('Market availability dates must be unique and valid.')
+        s['_month'] = s['_known'].dt.to_period('M')
+        for col in columns:
+            s[col] = pd.to_numeric(s[col], errors='raise').replace([np.inf, -np.inf], np.nan)
+        if kind == 'returns' and s['_month'].duplicated().any():
+            raise ValueError('Expected one calendar market return per month.')
+        monthly = s.groupby('_month')[columns].last()
+        full = pd.period_range(min(calendar.min(), monthly.index.min()), calendar.max(), freq='M')
+        monthly = monthly.reindex(full)
+        if kind == 'info':
+            # Persist only already published information, never backfill.
+            monthly = monthly.ffill()
+        lag = monthly.shift(1)
+        # Scaling uses only earlier observations, never the full sample.
+        mu = lag.expanding(min_periods=min_history).mean().shift(1)
+        sd = lag.expanding(min_periods=min_history).std(ddof=1).shift(1)
+        z = (lag - mu) / sd.where(sd > 1e-12)
+        z = z.mask((sd <= 1e-12) & lag.notna(), 0.0)
+        z.columns = [f'{kind}:{col}' for col in columns]
+        parts.append(z.reindex(calendar))
+    if not parts:
+        raise ValueError('Supply market_returns or market_info to include market information.')
+    market = pd.concat(parts, axis=1)
+    if market.columns.duplicated().any():
+        raise ValueError('Duplicate market predictor names.')
+    return market
+
+
+def _design(f, availability, M, V, market_returns, market_info):
+    _positive_int(M, 'M')
+    _positive_int(V, 'V', 2)
+    # At formation-month start use only outcomes completed in earlier months.
+    # Exact holding_end can make a return available sooner than the fallback.
+    lagged = pd.DataFrame(np.nan, index=f.index, columns=f.columns)
+    mom = lagged.copy()
+    vol = lagged.copy()
+    for t, month in enumerate(f.index):
+        before = month.start_time
+        known = f.where(availability.lt(before) & availability.lt(CUTOFF))
+        # Work backwards from the latest fully known, contiguous return month.
+        ready = np.flatnonzero(known.notna().all(axis=1).to_numpy())
+        if not len(ready):
+            continue
+        last = ready[-1]
+        for length, target, operation in ((M, mom, 'momentum'), (V, vol, 'volatility')):
+            window = known.iloc[max(0, last-length+1):last+1]
+            if len(window) != length or window.isna().any().any():
                 continue
-            if np.min(sol[:n]) < -1e-10:
-                continue
-            weight = np.zeros(3)
-            weight[ix] = np.maximum(0.0, sol[:n])
-            weight /= weight.sum()  # only remove round-off
-            value = float(weight @ mu - .5 * weight @ covariance @ weight
-                          - .5 * lambda_ * np.dot(weight-reference, weight-reference))
-            candidates.append((value, weight))
-    if not candidates:
-        raise RuntimeError("No feasible simplex stationary point found")
-    result = max(candidates, key=lambda pair: pair[0])[1]
-    if (result < -1e-10).any() or not np.isclose(result.sum(), 1):
-        raise AssertionError("Optimizer returned infeasible weights")
-    return result
+            if operation == 'momentum':
+                if window.lt(-1).any().any():
+                    raise ValueError('Cumulative momentum requires factor returns >= -100%.')
+                target.iloc[t] = (1 + window).prod() - 1
+            else:
+                target.iloc[t] = window.std(ddof=1)
+    market = _market_predictors(f.index, market_returns, market_info)
+    predictors = [np.ones(f.shape), _cross_z(mom).to_numpy(), -_cross_z(vol).to_numpy()]
+    names = ['constant', 'momentum', 'low_volatility']
+    for col in market:
+        predictors.append(np.broadcast_to(market[col].to_numpy()[:, None], f.shape))
+        names.append(col)
+    R = np.concatenate([p[:, :, None] * np.eye(f.shape[1]) for p in predictors], axis=1)
+    z = np.einsum('tmk,tk->tm', R, f.to_numpy())
+    b0 = np.r_[np.ones(f.shape[1])/f.shape[1], np.zeros((len(names)-1)*f.shape[1])]
+    return R, z, b0, names
 
 
-def moment_estimates(monthly: pd.DataFrame, momentum_windows: Sequence[int] = MOM_WINDOWS,
-                     covariance_windows: Sequence[int] = COV_WINDOWS,
-                     mu_windows: Sequence[int] = MU_WINDOWS) -> tuple[dict, dict, dict]:
-    """As-of t: use the contiguous window t-1,t-2,... only (no look-ahead)."""
-    r = monthly[list(FACTORS)].astype(float)
-    r = r.reindex(pd.period_range(r.index.min(), r.index.max(), freq="M"))
-    lag = r.shift(1)
-    means = {int(u):lag.rolling(int(u), min_periods=int(u)).mean() for u in mu_windows}
-    mom = {}
-    for M in momentum_windows:
-        M = int(M)
-        mom[M] = (1 + lag).rolling(M, min_periods=M).apply(np.prod, raw=True).pow(1/M) - 1
-    cov = {int(C):{} for C in covariance_windows}
-    for C in covariance_windows:
-        C=int(C)
-        for j in range(C-1, len(r)):
-            window = lag.iloc[j-C+1:j+1].to_numpy(dtype=float)
-            if window.shape == (C,3) and np.isfinite(window).all():
-                cov[C][r.index[j]] = np.cov(window, rowvar=False, ddof=1)
-    return means, mom, cov
+def _fit(z, availability, calendar, asof, C, lambda_, b0):
+    _positive_int(C, 'C', 2)
+    if not np.isfinite(lambda_) or lambda_ <= 0:
+        raise ValueError('lambda_ must be positive and finite.')
+    known = availability.lt(asof).all(axis=1) & availability.lt(CUTOFF).all(axis=1)
+    eligible = np.flatnonzero(known.to_numpy())
+    if not len(eligible):
+        raise ValueError(f'No realized training returns before {asof}.')
+    last = eligible[-1]
+    ix = np.arange(last-C+1, last+1)
+    if ix[0] < 0 or not known.iloc[ix].all() or not np.isfinite(z[ix]).all():
+        raise ValueError(f'Need {C} contiguous valid interaction months before {asof}.')
+    history = z[ix]
+    cov = np.atleast_2d(np.cov(history, rowvar=False, ddof=1))
+    b = np.linalg.solve(cov + lambda_*np.eye(len(b0)), history.mean(axis=0) + lambda_*b0)
+    return b, str(calendar[ix[0]]), str(calendar[ix[-1]])
 
 
-def calculate_weights(monthly: pd.DataFrame, M: int, C: int, U: int,
-                      lambda_: float, start: pd.Period, end: pd.Period,
-                      cached_moments: tuple | None = None) -> pd.DataFrame:
-    """Return as-of monthly factor weights. All input data precede that month."""
-    estimates = cached_moments or moment_estimates(monthly, [M], [C], [U])
-    means, moms, covs = estimates
-    records=[]
-    for t in pd.period_range(start, end, freq="M"):
-        if t not in covs[C] or t not in means[U].index or t not in moms[M].index:
-            raise ValueError(f"Insufficient contiguous L/S history for M={M}, C={C}, U={U} at {t}")
-        base = means[U].loc[t, list(FACTORS)].to_numpy(dtype=float)
-        trend = moms[M].loc[t, list(FACTORS)].to_numpy(dtype=float)
-        if not np.isfinite(base).all() or not np.isfinite(trend).all():
-            raise ValueError(f"Incomplete historical L/S factors for {t}; check leg coverage")
-        expected = base + BETA * (trend - trend.mean())
-        sigma = covs[C][t]
-        weights = solve_direct_weights(expected, sigma, lambda_)
-        record = {"holding_month":t, **dict(zip(FACTORS, weights))}
-        for f, mu in zip(FACTORS, expected):
-            record[f"expected_mu_{f}"] = mu
-        records.append(record)
-    return pd.DataFrame(records).set_index("holding_month")
+def _weights(R, b):
+    raw = np.einsum('tmk,m->tk', R, b)
+    gross = np.abs(raw).sum(axis=1)
+    weights = np.zeros_like(raw)
+    valid = np.isfinite(raw).all(axis=1)
+    weights[~valid] = np.nan
+    active = valid & (gross > 1e-12)
+    weights[active] = raw[active] / gross[active, None]
+    return weights
 
 
-def calculate_returns(monthly: pd.DataFrame, weight_table: pd.DataFrame,
-                      start: pd.Period, end: pd.Period) -> pd.Series:
-    return returns_from_weights(monthly, weight_table[list(FACTORS)], start, end)
+def _stock_output(factor_values_list, weights, directions, output_kind):
+    K = weights.shape[1]
+    if not isinstance(factor_values_list, list) or len(factor_values_list) != K:
+        raise ValueError('One stock signal DataFrame is required per factor.')
+    directions = np.ones(K) if directions is None else np.asarray(directions, dtype=float)
+    if directions.shape != (K,) or not np.isin(directions, [-1, 1]).all():
+        raise ValueError('Provide one direction (+1 or -1) per factor.')
+    if output_kind not in ('weights', 'score'):
+        raise ValueError("output_kind must be 'weights' or 'score'.")
+    signals = []
+    for i, frame in enumerate(factor_values_list):
+        s = frame[['date', 'ticker', 'value']].copy()
+        s['date'] = pd.to_datetime(s['date'], errors='raise').dt.normalize()
+        s = s.loc[s['date'].lt(CUTOFF) & s['date'].dt.to_period('M').isin(weights.index)]
+        s['ticker'] = s['ticker'].astype('string').str.strip()
+        if s[['date', 'ticker']].isna().any().any() or s['ticker'].eq('').any() or s.duplicated(['date', 'ticker']).any():
+            raise ValueError('Invalid or duplicate stock keys.')
+        s['value'] = pd.to_numeric(s['value'], errors='raise').replace([np.inf, -np.inf], np.nan)
+        signals.append(s.set_index(['date', 'ticker'])['value'].rename(i))
+    scores = pd.concat(signals, axis=1).sort_index().mul(directions, axis=1).dropna(how='any')
+    if scores.empty:
+        raise ValueError('No common valid stock signals in the output window.')
+    dates = scores.index.get_level_values('date')
+    if dates.unique().to_period('M').duplicated().any():
+        raise ValueError('Use one consistent stock snapshot date per month.')
+    grouped = scores.groupby(level='date')
+    sd = grouped.transform('std', ddof=0)
+    normalized = (scores-grouped.transform('mean'))/sd.where(sd > 1e-12)
+    normalized = normalized.mask(sd <= 1e-12, 0.0)
+    value = np.sum(normalized.to_numpy()*weights.reindex(dates.to_period('M')).to_numpy(), axis=1)
+    out = pd.Series(value, index=scores.index, name='value').reset_index()
+    if not np.isfinite(out['value']).all():
+        raise ValueError('Invalid factor weights or stock values in output window.')
+    missing_months = weights.index.difference(out['date'].dt.to_period('M').unique())
+    if len(missing_months):
+        raise ValueError(f'No stock signals for output months: {list(map(str, missing_months))}')
+    if output_kind == 'weights':
+        gross = out.groupby('date')['value'].transform(lambda s: s.abs().sum())
+        out['value'] = out['value'].div(gross.where(gross > 1e-12)).fillna(0.0)
+    return out[['date', 'ticker', 'value']].sort_values(['date', 'ticker']).reset_index(drop=True)
 
 
-def dynamic_factor_timing(stock_daily: pd.DataFrame, look_back_period: int = 12,
-                          lambda_: float = 0.1, covariance_lookback: int = 24,
-                          mu_lookback: int = 24) -> pd.DataFrame:
-    """Team-compatible stock-level output: columns [ticker, date, signal].
+def dynamic_model(factor_returns_list, factor_values_list, M=12, *, V=12, C=36,
+                  lambdas=(0.001, 0.01, 0.1, 1.0), market_returns=None,
+                  market_info=None, directions=None, validation_start='2023-01',
+                  validation_end='2024-06', test_start='2024-09', test_end=None,
+                  output_kind='weights', return_details=False):
+    """Return date,ticker,value; optionally return (output, diagnostics).
 
-    The input named stock_daily mirrors your GitHub stub, but it must be the
-    project MONTHLY signal/forward-return panel, not daily OHLCV alone.
-    `date` is holding month YYYY-MM, NOT a daily trade timestamp.
+    Default dates are implementation choices, not user-specified train dates.
+    Actual training span is reported after checking history availability.
+    Market info date/available_date MUST denote when all values became known.
+    No VIX/spread columns are invented: supply their published histories.
     """
-    monthly, positions, _ = construct_long_short_factors(stock_daily)
-    min_start = monthly.index.min() + max(look_back_period, covariance_lookback, mu_lookback)
-    weights = calculate_weights(monthly, int(look_back_period), int(covariance_lookback),
-                                int(mu_lookback), float(lambda_), min_start, monthly.index.max())
-    return combine_stock_signals(positions, weights)
+    vs, ve, ts = [pd.Period(x, freq='M') for x in (validation_start, validation_end, test_start)]
+    if not vs <= ve < ts or ts != TEST_START:
+        raise ValueError('Validation must precede Test; Test starts 2024-09.')
+    if ve >= pd.Period('2025-01', freq='M'):
+        raise ValueError('2025/2026 data are prohibited.')
+    f, availability = _returns(factor_returns_list)
+    R, z, b0, names = _design(f, availability, M, V, market_returns, market_info)
+    # Every Validation outcome must have completed before Test selection.
+    vi = (f.index >= vs) & (f.index <= ve)
+    if vi.sum() < 2 or not np.isfinite(f.loc[vi]).all().all():
+        raise ValueError('Need at least two complete Validation months.')
+    if not availability.loc[vi].lt(ts.start_time).all().all():
+        raise ValueError('Validation forward returns are not fully realized before Test starts.')
+    rows = []
+    for lam in lambdas:
+        b, train_first, train_last = _fit(z, availability, f.index, vs.start_time, C, lam, b0)
+        w = _weights(R[vi], b)
+        if not np.isfinite(w).all():
+            raise ValueError('Validation predictors are incomplete.')
+        r = np.sum(w*f.loc[vi].to_numpy(), axis=1)
+        sd = r.std(ddof=1)
+        ratio = r.mean()/sd if sd > 1e-12 else np.nan
+        rows.append(dict(lambda_=float(lam), validation_return_vol_ratio=ratio,
+                         train_first=train_first, train_last=train_last))
+    grid = pd.DataFrame(rows)
+    if grid.empty or not np.isfinite(grid['validation_return_vol_ratio']).all():
+        raise ValueError('Empty grid or undefined Validation return/vol ratio.')
+    grid = grid.sort_values(['validation_return_vol_ratio', 'lambda_'], ascending=[False, True]).reset_index(drop=True)
+    lam = float(grid.iloc[0]['lambda_'])
+    b, fit_first, fit_last = _fit(z, availability, f.index, ts.start_time, C, lam, b0)
+    # Future holding intervals cannot cross 2025, even if formation date is 2024.
+    allowed = availability.notna().all(axis=1) & availability.lt(CUTOFF).all(axis=1)
+    ti = (f.index >= ts) & allowed.to_numpy()
+    if test_end is not None:
+        te = pd.Period(test_end, freq='M')
+        if te >= pd.Period('2025-01', freq='M'):
+            raise ValueError('Test cannot include 2025/2026.')
+        ti &= f.index <= te
+    if not ti.any() or f.index[ti][0] != ts:
+        raise ValueError('No eligible Test beginning 2024-09.')
+    if not pd.period_range(ts, f.index[ti][-1], freq='M').equals(f.index[ti]):
+        raise ValueError('Gaps in Test holding interval metadata.')
+    wt = pd.DataFrame(_weights(R[ti], b), index=f.index[ti], columns=f.columns)
+    wt.index.name = 'formation_month'
+    output = _stock_output(factor_values_list, wt, directions, output_kind)
+    details = dict(factor_weights=wt, validation_grid=grid,
+                   coefficients=pd.Series(b, index=[f'{name}:factor_{k}' for name in names for k in range(f.shape[1])]),
+                   settings=dict(selected_lambda=lam, M=M, V=V, C=C,
+                                 validation_start=str(vs), validation_end=str(ve),
+                                 test_start=str(ts), test_end=str(wt.index.max()),
+                                 test_fit_first=fit_first, test_fit_last=fit_last,
+                                 market_predictors=names[3:], output_kind=output_kind,
+                                 test_coefficients_frozen=True,
+                                 dates_are='formation dates', prohibited_years=[2025, 2026],
+                                 selection_metric='factor portfolio Validation return/vol; not stock engine performance'))
+    return (output, details) if return_details else output
 
 
-def hyperparameter_tuning(stock_daily: pd.DataFrame,
-                          look_back_periods: Sequence[int] = MOM_WINDOWS,
-                          lambdas: Sequence[float] = LAMBDAS,
-                          covariance_windows: Sequence[int] = COV_WINDOWS,
-                          mu_windows: Sequence[int] = MU_WINDOWS) -> pd.DataFrame:
-    """Full 4-dimensional Validation grid; NEVER uses Test for model selection."""
-    if set(FACTORS).issubset(stock_daily.columns):
-        monthly=stock_daily[list(FACTORS)].copy()
-        monthly.index = pd.PeriodIndex(monthly.index.astype(str),freq="M")
-    else:
-        monthly=construct_long_short_factors(stock_daily)[0]
-    estimates=moment_estimates(monthly, look_back_periods, covariance_windows, mu_windows)
-    rows=[]
-    for M,C,U,lam in itertools.product(look_back_periods,covariance_windows,mu_windows,lambdas):
-        weights = calculate_weights(monthly, int(M), int(C), int(U), float(lam),
-                                    VAL_START, VAL_END, estimates)
-        r = calculate_returns(monthly, weights, VAL_START, VAL_END)
-        rows.append({"momentum_lookback":int(M), "covariance_lookback":int(C),
-                     "mu_lookback":int(U), "lambda":float(lam), **performance(r)})
-    grid=pd.DataFrame(rows)
-    expected=len(look_back_periods)*len(covariance_windows)*len(mu_windows)*len(lambdas)
-    assert len(grid)==expected
-    if grid["return_vol_ratio"].isna().any():
-        raise ValueError("Undefined return/vol for one or more Validation combinations")
-    return grid.sort_values(["return_vol_ratio", "momentum_lookback", "covariance_lookback",
-                             "mu_lookback", "lambda"],
-                            ascending=[False,True,True,True,True], kind="stable").reset_index(drop=True)
-
-
-def run(input_path: Path | pd.DataFrame, output_dir: Path, tail: float = FACTOR_TAIL,
-        missing_policy: str = "observed", min_coverage: float = 0.95,
-        export_stock_signals: bool = True) -> None:
-    panel=validate_stock_data(input_path) if isinstance(input_path, pd.DataFrame) else load_stock_data(input_path)
-    monthly, positions, coverage = construct_long_short_factors(panel, tail, missing_policy, min_coverage)
-    grid=hyperparameter_tuning(monthly)
-    row=grid.iloc[0]
-    M,C,U,lam=(int(row.momentum_lookback), int(row.covariance_lookback),
-               int(row.mu_lookback), float(row["lambda"]))
-    estimates=moment_estimates(monthly)
-    val_weights=calculate_weights(monthly,M,C,U,lam,VAL_START,VAL_END,estimates)
-    test_weights=calculate_weights(monthly,M,C,U,lam,TEST_START,TEST_END,estimates)
-    val_opt=calculate_returns(monthly,val_weights,VAL_START,VAL_END)
-    test_opt=calculate_returns(monthly,test_weights,TEST_START,TEST_END)
-
-    # Static comparator: average of selected Validation factor weights, frozen for Test.
-    frozen=val_weights[list(FACTORS)].mean(axis=0)
-    if (frozen<0).any() or not np.isclose(frozen.sum(),1):
-        raise AssertionError("Static Validation-derived weights invalid")
-
-    # Momentum-only is intentionally NOT run here; see momentum.py.
-    # This keeps parameter tuning and model outputs truly separated.
-
-    summary_rows=[]
-    monthly_test={}
-    for label,start,end,optimal,wt in (("Validation", VAL_START, VAL_END,val_opt,val_weights),
-                                       ("Test",TEST_START,TEST_END,test_opt,test_weights)):
-        equal=equal_weight_returns(monthly,start,end)
-        static_weights=pd.DataFrame(np.tile(frozen.to_numpy(),(len(pd.period_range(start,end,freq='M')),1)),
-                                    index=pd.period_range(start,end,freq='M'),columns=list(FACTORS))
-        static=calculate_returns(monthly,static_weights,start,end)
-        sample={"Equal-weight L/S":equal,
-                "Validation-static L/S":static, "Dynamic mu-Sigma L/S":optimal}
-        for name,series in sample.items():
-            summary_rows.append({"sample":label,"strategy":name,
-                                 "selected_M":M,"selected_C":C,"selected_U":U,
-                                 "selected_lambda":lam, **performance(series)})
-        if label=="Test":
-            monthly_test=sample
-    summary=pd.DataFrame(summary_rows)
-    returns=pd.DataFrame(monthly_test).sort_index()
-    returns.index=returns.index.astype(str)
-    returns.index.name="holding_month"
-    test_weights_out=test_weights.copy()
-    test_weights_out.index=test_weights_out.index.astype(str)
-    test_weights_out.index.name="holding_month"
-    # Ex-ante positions of selected factor sleeves have net stock exposure zero.
-    if not np.allclose(test_weights[list(FACTORS)].sum(axis=1),1):
-        raise AssertionError("Dynamic factor allocation does not sum to 1")
-
-    print("\n=== LONG-SHORT STOCK FACTORS | DIRECT DYNAMIC mu-Sigma ===")
-    print(f"Input: TEAM modular monthly-aligned panel | eligible stock-months: {len(panel):,} | each tail: {tail:.0%}")
-    print("Allocation: factor weights >=0 sum=1; each factor sleeve +1 LONG/-1 SHORT")
-    print("Expected returns: historical U-month mean + 0.5*(M-month geometric momentum - cross-factor mean)")
-    print(f"Missing policy: {missing_policy}; min leg coverage={min_coverage:.2%}")
-    val_cover=coverage[coverage["date"].between(str(VAL_START),str(VAL_END))]
-    print("Validation leg coverage:\n",val_cover.groupby(["factor","leg"])["coverage"].agg(["min","mean"]).round(4).to_string())
-    print("\nDYNAMIC VALIDATION GRID: 36 combinations; top 10:")
-    print(grid[["momentum_lookback","covariance_lookback","mu_lookback","lambda","return_vol_ratio"]]
-          .head(10).round(5).to_string(index=False))
-    print("Chosen dynamic parameters using Validation:",{"M":M,"C":C,"U":U,"lambda":lam})
-    print("Momentum-only is a separate independent module: run momentum.py")
-    print("\nVALIDATION / TEST PERFORMANCE:\n",summary[["sample","strategy","months", "annualized_mean_return",
-                                                                "annualized_volatility","return_vol_ratio",
-                                                                "cumulative_return","max_drawdown"]].round(5).to_string(index=False))
-    print("\nFrozen Validation-average L/S sleeve weights:",frozen.round(4).to_dict())
-    print("Dynamic Test sleeve weight means:",test_weights[list(FACTORS)].mean().round(4).to_dict())
-    print("WARNING: missing stock returns observed-only assumption, no transaction or borrow costs.")
-    print("WARNING: old Test period had been viewed in previous experiments; these are post-hoc comparisons.")
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    grid.to_csv(output_dir/"dynamic_validation_grid.csv",index=False)
-    summary.to_csv(output_dir/"dynamic_summary.csv",index=False)
-    returns.to_csv(output_dir/"dynamic_oos_returns.csv")
-    test_weights_out.to_csv(output_dir/"dynamic_oos_factor_weights.csv")
-    if export_stock_signals:
-        sig=combine_stock_signals(positions,test_weights[list(FACTORS)],TEST_START,TEST_END)
-        sig.to_csv(output_dir/"dynamic_signals.csv",index=False)
-    print("\nSaved results to:",output_dir)
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="TEAM DATA: monthly L/S sleeves + dynamic mu-Sigma optimizer")
-    parser.add_argument("--data-dir", default=None,
-                        help="Root with data/factors and data/returns, or data folder itself")
-    parser.add_argument("--universe", default=None,
-                        help="Override required MONTHLY universe (default: data/universe/universe_base_monthly.parquet)")
-    parser.add_argument("--max-signal-age-days", type=int, default=7)
-    parser.add_argument("--input", default=None, help="LEGACY premerged input, only if explicitly selected")
-    parser.add_argument("--output-dir", default=None)
-    parser.add_argument("--tail", type=float, default=FACTOR_TAIL)
-    parser.add_argument("--missing-policy", choices=["observed", "strict"], default="observed")
-    parser.add_argument("--min-leg-coverage", type=float, default=0.95)
-    parser.add_argument("--no-stock-signals", action="store_true")
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--data-dir', type=Path, required=True)
+    parser.add_argument('--output-dir', type=Path, default=Path('results_dynamic'))
+    parser.add_argument('--factors', nargs='+', default=['momentum', 'size', 'value'])
+    parser.add_argument('--directions', nargs='+', type=int)
+    parser.add_argument('--M', type=int, default=12)
+    parser.add_argument('--V', type=int, default=12)
+    parser.add_argument('--C', type=int, default=36)
+    parser.add_argument('--market-returns', type=Path)
+    parser.add_argument('--market-info', type=Path)
+    parser.add_argument('--validation-start', default='2023-01')
+    parser.add_argument('--validation-end', default='2024-06')
+    parser.add_argument('--test-end', default=None)
+    parser.add_argument('--output-kind', choices=['weights', 'score'], default='weights')
     args = parser.parse_args()
-    if args.input:
-        path = Path(args.input).expanduser().resolve()
-        panel = load_stock_data(path)
-        data_root = path.parent
-        print("WARNING: using LEGACY premerged source, not the five modular Parquet files")
-    else:
-        panel, sources = load_team_monthly_data(args.data_dir, args.universe,
-                                                args.max_signal_age_days)
-        base = find_team_data_dir(args.data_dir)
-        data_root = base.parent if base.name.lower() == "data" else base
-        path = Path(sources["monthly_return"])
-    destination = Path(args.output_dir).expanduser().resolve() if args.output_dir else data_root / "results_dynamic"
-    run(panel, destination, args.tail, args.missing_policy,
-        args.min_leg_coverage, not args.no_stock_signals)
-
-if __name__ == "__main__":
-    main()
+    returns = [pd.read_csv(args.data_dir/'factor_returns'/f'{f}_long_short_20_returns.csv') for f in args.factors]
+    values = [pd.read_parquet(args.data_dir/'factors'/f'monthly_{f}.parquet') for f in args.factors]
+    directions = args.directions or [-1 if f == 'size' else 1 for f in args.factors]
+    result, details = dynamic_model(returns, values, args.M, V=args.V, C=args.C,
+        market_returns=pd.read_csv(args.market_returns) if args.market_returns else None,
+        market_info=pd.read_csv(args.market_info) if args.market_info else None,
+        directions=directions, validation_start=args.validation_start,
+        validation_end=args.validation_end, test_end=args.test_end,
+        output_kind=args.output_kind, return_details=True)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    result.to_csv(args.output_dir/'dynamic_signals.csv', index=False, date_format='%Y-%m-%d')
+    for name in ('factor_weights', 'validation_grid', 'coefficients'):
+        details[name].to_csv(args.output_dir/f'{name}.csv', index=name != 'validation_grid')
+    (args.output_dir/'settings.json').write_text(json.dumps(details['settings'], indent=2))
+    print(json.dumps(details['settings'], indent=2))
+    print(result.head().to_string(index=False))
+    print('Use a direct-weight engine for weights; the existing ranking engine requires --output-kind score.')
