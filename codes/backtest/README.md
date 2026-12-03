@@ -1,76 +1,59 @@
 # Backtests
 
-| File | Purpose |
-| --- | --- |
-| `backtest_engine.py` | Daily/monthly Long–Short 20% engine using separate factor, return, and universe files. |
-| `backtest.py` | Monthly long-only, equal-weight stock backtest engine. |
-| `../models/factor_return.py` | Daily/monthly long-short 20% returns, dated by holding end. |
-| `run_technical_backtest.py` | Legacy four-factor runner, including low volatility. |
-| `run_backtest.ipynb` | Notebook entry point for the legacy runner. |
-| `backtest.ipynb`, `backtest(1).ipynb` | Earlier monthly stock backtests. |
-| `direct_portfolio_optimization_readable.ipynb` | Factor-allocation optimization and evaluation. |
+- `backtest_engine.py`: daily/monthly stock-level factor backtest engine.
+- `backtest_example.ipynb`: Momentum example using three DataFrame inputs.
 
-From the project root:
+Open the notebook with the project's Python environment and run cells in order.
+Set `FREQ = "daily"` or `"monthly"`; all three input files follow this setting:
 
-```bash
-python -m codes.models.factor_return --help
-python -m codes.backtest.run_technical_backtest --help
-```
+| Input | Default file | Columns |
+| --- | --- | --- |
+| Factor | `data/factors/{freq}_momentum.parquet` | `date, ticker, value` |
+| Return | `data/returns/{freq}_forward_return.parquet` | `date, ticker, holding_begin, holding_end, forward_return` |
+| Universe | `data/universe/universe_base_{freq}.parquet` | `date, ticker, in_universe` |
 
-```python
-from codes.backtest.backtest import FactorBacktester, backtest
-from codes.models.factor_return import calculate_factor_return
-```
-
-Relative CLI data/output paths resolve from the project root. Notebooks locate
-the root from their working directory and work from the root or this folder.
-Default outputs go under `output/backtest/`.
-
-`python -m codes.models.factor_return` reads daily/monthly factors from
-`data/factors/`, matching base universes and forward returns by signal date.
-It saves `data/factor_returns/{freq}_{factor_name}_returns.parquet` with
-`date, factor_return`, where `date` is the holding end. The function requires
-factor, forward-return, and universe DataFrames. Missing pairs are excluded
-before ranking. Each leg holds floor(N/5) stocks; at least 10 eligible stocks
-are required per signal date. The command skips initial insufficient-history
-dates and unfinished terminal holding periods. Size defaults to `low`, other
-factors to `high`; `--direction` overrides this choice.
-
-Legacy runners/notebooks require `stock_signals_with_forward_returns*.parquet`
-with their original merged schema. Place one in `data/` or set the input path;
-separate signal/return/universe files are not substituted automatically.
-Use `backtest_engine.py` for the existing separate files.
-
-## Unified engine
+All inputs match by signal `date` and `ticker`. The engine also accepts file
+paths; omitted return/universe inputs use the frequency-specific defaults.
 
 ```python
 from codes.backtest.backtest_engine import FactorBacktester
 
-engine = FactorBacktester(freq="daily", factor="daily_momentum.parquet")
-result = engine.run()
-print(result.metrics)
+engine = FactorBacktester(
+    freq="daily",
+    factor=factor_df,
+    forward_return=return_df,
+    universe=universe_df,
+)
+result = engine.run(missing_policy="exclude", name="Daily Momentum LS20")
+display(result.metrics)
 result.plot()
-result.save("output/backtest/daily_momentum_base")
-
-monthly = FactorBacktester(freq="monthly", factor="monthly_momentum.parquet").run()
 ```
 
-Defaults use `data/returns/{freq}_forward_return.parquet` and
-`data/universe/universe_base_{freq}.parquet`. Factor basenames resolve in
-`data/factors/`. Each input may instead be a DataFrame or explicit file path.
+The engine removes inactive/unmatched universe rows and missing factor values
+before ranking. It buys the best 20% and shorts the worst 20%, equal-weighted
+within each leg (+1/-1 budgets). Tail counts round down, with a minimum of one;
+ticker order breaks ties. Size uses `higher_is_better=False`.
 
-Universe-excluded factor values become NaN before ranking. Each period buys
-the best 20% and shorts the worst 20%, with equal weights within each leg
-(+1/-1 budgets, gross exposure 2). Tail counts round down, with a minimum of
-one stock; ticker order breaks ties. Size uses `run(higher_is_better=False)`.
+Only `missing_policy="exclude"` is supported: missing selected stock returns
+are removed after selection and each observed leg is reweighted. `min_stocks`
+defaults to 5 and counts valid factor signals within the active universe.
+Initial insufficient-history dates and unfinished holding periods are skipped;
+later insufficient signals or an entirely unobserved leg leave NaN returns,
+which block metrics and plots. The base universe uses future-return availability.
 
-`result.period_returns` is indexed by signal date and retains actual holding
-dates; `short_return` is the shorted stocks' return, so portfolio return is
-`long_return - short_return`. `result.holdings` records ranks and weights.
-Annualization uses 252/12 periods. Returns exclude costs and financing.
+`result.period_returns` is indexed by signal date and includes holding dates,
+leg returns, `gross_return`, coverage, wealth, and drawdown. `result.holdings`
+contains selected stocks, weights, and contributions. Metrics use 252/12 periods
+per year. Supplied holding intervals are used without another shift; returns
+exclude trading costs and financing. Charts use holding-end dates.
 
-Initial insufficient-history dates and incomplete terminal intervals are
-reported in metadata. Internal gaps remain unknown and block metrics/plots.
-Default `missing_policy="strict"` preserves unknown selected-stock returns;
-`"exclude"` reweights observed stocks separately in each leg. Base-universe
-membership uses future-return availability and is an ex-post sample filter.
+Optional exports (relative paths resolve from the project root):
+
+```python
+result.save("output/backtest/daily_momentum_base")
+result.plot(save_path="output/backtest/daily_momentum_base/performance.png")
+```
+
+`save()` writes period returns and holdings as Parquet, metrics as CSV, and
+metadata as JSON. `codes/models/factor_return.py` separately produces two-column
+factor-return series dated by holding end; its filtering rules differ from this engine.
