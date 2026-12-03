@@ -1,110 +1,110 @@
-"""Monthly factor momentum model. Both input lists: [Momentum, Size, Value]."""
+"""Monthly factor momentum for any number of factors."""
 
 import numpy as np
 import pandas as pd
 
-FACTORS = ["momentum", "size", "value"]
 
-
-def mom_model(factor_returns_list, factor_values_list, M, standardization=True):
+def mom_model(factor_returns_list, factor_values_list, M,
+              standardization=True, directions=None):
     """Return a DataFrame with columns date, ticker, value.
 
-    factor_returns_list: three DataFrames with date and return columns.
-    factor_values_list: three DataFrames with date, ticker, value columns.
-    M: momentum lookback in months.
-    standardization: True uses demeaned momentum; False uses raw momentum.
-    Both weight rules normalize by the sum of absolute scores, without std.
-    Return dates must be formation dates, as in factor_return.py.
+    Both lists contain DataFrames in the same factor order:
+    returns: date, return (or long_short_20_return), dated by formation month.
+    values: date, ticker, value.
+    M: lookback in months.
+    standardization: True = demeaned momentum; False = raw momentum.
+    directions: +1 for high-is-good, -1 for low-is-good (default: all +1).
     """
-    for frames in (factor_returns_list, factor_values_list):
-        if not isinstance(frames, list) or len(frames) != 3 or not all(
-            isinstance(df, pd.DataFrame) for df in frames
-        ):
-            raise ValueError("Inputs must be lists of three DataFrames.")
+    K = len(factor_returns_list)
+    if (K < 1 or len(factor_values_list) != K or
+            not all(isinstance(frames, list) for frames in
+                    (factor_returns_list, factor_values_list)) or
+            not all(isinstance(df, pd.DataFrame)
+                    for df in factor_returns_list + factor_values_list)):
+        raise ValueError("Inputs must be nonempty lists of DataFrames of equal length.")
     if isinstance(M, bool) or not isinstance(M, (int, np.integer)) or M < 1:
         raise ValueError("M must be a positive integer.")
+    if standardization and K < 2:
+        raise ValueError("Demeaned momentum requires at least two factors.")
+    directions = np.ones(K) if directions is None else np.asarray(directions, dtype=float)
+    if directions.shape != (K,) or not np.isin(directions, [-1, 1]).all():
+        raise ValueError("Provide one direction (+1 or -1) per factor.")
 
-    # 1. Align monthly factor returns and stock factor values.
-    returns = []
-    signals = []
-    for name, ret, raw in zip(FACTORS, factor_returns_list, factor_values_list):
+    # 1. Align factor returns and stock signals by date and ticker.
+    returns, signals = [], []
+    for i, (ret, raw) in enumerate(zip(factor_returns_list, factor_values_list)):
         if list(ret.columns) not in (["date", "return"], ["date", "long_short_20_return"]):
-            raise ValueError(f"Invalid return columns: {name}")
+            raise ValueError(f"Invalid return columns for factor {i}.")
         month = pd.to_datetime(ret["date"]).dt.to_period("M")
-        r = pd.to_numeric(ret.iloc[:, 1]).replace([np.inf, -np.inf], np.nan)
-        returns.append(pd.Series(r.to_numpy(), index=month, name=name))
         if month.isna().any() or month.duplicated().any():
-            raise ValueError(f"Invalid or duplicate return months: {name}")
+            raise ValueError(f"Invalid or duplicate return months for factor {i}.")
+        r = pd.to_numeric(ret.iloc[:, 1]).replace([np.inf, -np.inf], np.nan)
+        returns.append(pd.Series(r.to_numpy(), index=month, name=i))
 
         s = raw[["date", "ticker", "value"]].copy()
         s["date"] = pd.to_datetime(s["date"]).dt.normalize()
         s["ticker"] = s["ticker"].astype("string").str.strip()
-        if s[["date", "ticker"]].isna().any().any() or s["ticker"].eq("").any():
-            raise ValueError(f"Missing date or ticker: {name}")
+        if (s[["date", "ticker"]].isna().any().any() or s["ticker"].eq("").any()
+                or s.duplicated(["date", "ticker"]).any()):
+            raise ValueError(f"Invalid or duplicate stock keys for factor {i}.")
         s["value"] = pd.to_numeric(s["value"]).replace([np.inf, -np.inf], np.nan)
-        signals.append(s.rename(columns={"value": name}).set_index(["date", "ticker"]))
+        signals.append(s.set_index(["date", "ticker"])["value"].rename(i))
 
     returns = pd.concat(returns, axis=1).sort_index()
-    panel = pd.concat(signals, axis=1).sort_index().reset_index()
-    months = panel["date"].dt.to_period("M")
-    if returns.empty or panel.empty:
+    scores = pd.concat(signals, axis=1).sort_index()
+    if returns.empty or scores.empty:
         raise ValueError("Empty factor data.")
-    if panel["date"].drop_duplicates().dt.to_period("M").duplicated().any():
+    dates = scores.index.get_level_values("date")
+    months = dates.to_period("M")
+    if dates.unique().to_period("M").duplicated().any():
         raise ValueError("Use one consistent stock snapshot date per month.")
-    if panel.duplicated(["date", "ticker"]).any():
-        raise ValueError("Duplicate stock factor keys.")
 
-    # 2. Compute momentum weights using only fully realized returns.
+    # 2. Compute momentum weights using fully realized forward returns.
     calendar = pd.period_range(min(returns.index.min(), months.min()),
                                max(returns.index.max(), months.max()), freq="M")
     history = returns.reindex(calendar).shift(2)
-    # A return labelled month t exits at the beginning of month t+2.
     momentum = (1 + history).rolling(M).apply(np.prod, raw=True) - 1
     momentum = momentum.replace([np.inf, -np.inf], np.nan)
     if standardization:
-        weight_scores = momentum.sub(momentum.mean(axis=1, skipna=False), axis=0)
-    else:
-        weight_scores = momentum
+        momentum = momentum.sub(momentum.mean(axis=1, skipna=False), axis=0)
+    gross = momentum.abs().sum(axis=1, min_count=K)
+    weights = momentum.div(gross.where(gross > 1e-12), axis=0)
 
-    gross = weight_scores.abs().sum(axis=1, min_count=3)
-    weights = weight_scores.div(gross.where(gross > 1e-12), axis=0)
-
-    # 3. Orient and standardize stock signals, then combine them.
-    scores = panel[FACTORS].copy()
-    scores["size"] = -scores["size"].where(scores["size"] > 0)
-    scores = scores.where(scores.notna().all(axis=1), np.nan, axis=0)
-    grouped = scores.groupby(panel["date"])
+    # 3. Orient and standardize stock signals; require all factors.
+    scores = scores.mul(directions, axis=1).dropna(how="any").reindex(scores.index)
+    grouped = scores.groupby(level="date")
     std = grouped.transform("std", ddof=0)
     z = (scores - grouped.transform("mean")) / std.where(std > 1e-12)
-
     stock_weights = weights.reindex(months).to_numpy()
-    panel["value"] = np.sum(z.to_numpy() * stock_weights, axis=1)
-    return panel[["date", "ticker", "value"]]
+    value = np.sum(z.to_numpy() * stock_weights, axis=1)
+    return pd.Series(value, index=scores.index, name="value").reset_index()
+
 
 if __name__ == "__main__":
+    import argparse
+    from pathlib import Path
 
-    factor_returns_list = [
-        pd.read_csv(f"data/factor_returns/{f}_long_short_20_returns.csv")
-        for f in ["momentum", "size", "value"]
-    ]
+    parser = argparse.ArgumentParser(description="Run both momentum models.")
+    parser.add_argument("--factors", nargs="+", default=["momentum", "size", "value"])
+    parser.add_argument("--directions", nargs="+", type=int, default=None)
+    parser.add_argument("--M", type=int, default=12)
+    args = parser.parse_args()
 
-    factor_values_list = [
-        pd.read_parquet(f"data/factors/monthly_{f}.parquet")
-        for f in ["momentum", "size", "value"]
-    ]
+    root = Path(__file__).resolve().parents[2]
+    directions = args.directions
+    if directions is None:
+        directions = [-1 if f == "size" else 1 for f in args.factors]
 
-    M = 12
+    factor_returns = [pd.read_csv(root / "data/factor_returns" /
+                                  f"{f}_long_short_20_returns.csv")
+                      for f in args.factors]
+    factor_values = [pd.read_parquet(root / "data/factors" / f"monthly_{f}.parquet")
+                     for f in args.factors]
 
     for standardization in [True, False]:
-
-        result = mom_model(
-            factor_returns_list,
-            factor_values_list,
-            M,
-            standardization=standardization
-        )
-
-        print(f"\nStandardization = {standardization}")
-        print(result.dropna().head(10))
+        result = mom_model(factor_returns, factor_values, args.M,
+                           standardization=standardization, directions=directions)
+        print(f"\nStandardization = {standardization}, M = {args.M}")
+        print(result.dropna(subset=["value"]).head(10).to_string(index=False))
         print("Total rows:", len(result))
         print("Valid values:", result["value"].count())
