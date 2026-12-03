@@ -1,0 +1,122 @@
+\documentclass[11pt]{article}
+\usepackage[margin=0.9in]{geometry}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{xcolor}
+\usepackage{microtype}
+\definecolor{navy}{RGB}{30,72,112}
+\newcommand{\R}{\mathbb{R}}
+
+\title{\textbf{Short Notes on Factor Timing}}
+\author{QMIM Final Project}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section*{1. Setup and baseline}
+
+Suppose we have $K$ factor return series. Each factor is itself an investment
+portfolio. Let
+\[
+\bm f_t=(f_{1,t},\ldots,f_{K,t})^{\top}
+\]
+be the factor returns in period $t$. If the weights are chosen using
+information available at $t-1$, the combined portfolio return is
+\[
+r_{p,t}=\bm w_{t-1}^{\top}\bm f_t
+=\sum_{i=1}^{K}w_{i,t-1}f_{i,t}.
+\]
+The main problem is therefore to determine $\bm w_{t-1}$.
+
+The baseline is the static equal-weight portfolio:
+\[
+\bm w^{\mathrm{EW}}=\frac{1}{K}\bm 1,
+\qquad
+r^{\mathrm{EW}}_{p,t}=\frac{1}{K}\sum_{i=1}^{K}f_{i,t}.
+\]
+
+\section*{2. Factor momentum}
+
+For each factor, calculate its cumulative return over the previous $m$
+periods:
+\[
+p_{i,t-1}=\prod_{j=1}^{m}(1+f_{i,t-j})-1.
+\]
+Convert these signals into portfolio weights. A continuous version is
+\[
+\widetilde p_{i,t-1}
+=\frac{p_{i,t-1}-\overline p_{t-1}}
+{\operatorname{sd}_{j}(p_{j,t-1})},
+\qquad
+w^{\mathrm{MOM}}_{i,t-1}
+=\frac{\widetilde p_{i,t-1}}
+{\sum_{j=1}^{K}|\widetilde p_{j,t-1}|}.
+\]
+Thus, factors with stronger recent performance receive larger positive
+weights, while weaker factors receive smaller or negative weights. A simpler
+alternative uses only the sign of each factor's past return.
+
+\section*{3. Dynamic factor timing}
+
+Dynamic factor timing combines factor returns with lagged predictors. The
+predictors may include past factor returns, realized volatility, or market
+conditions. Collect the predictor information known at $t-1$ in a matrix
+\[
+\bm R_{t-1}\in\R^{M\times K}.
+\]
+The factor-predictor interaction returns are
+\[
+\bm z_t=\bm R_{t-1}\bm f_t.
+\]
+For example, one element of $\bm z_t$ may be the return of factor $i$ in
+period $t$ multiplied by its momentum signal observed at $t-1$.
+
+Let $\bm b\in\R^M$ denote the weights on the interaction returns. Then
+\[
+r_{p,t}
+=\bm b^{\top}\bm z_t
+=\bm b^{\top}\bm R_{t-1}\bm f_t.
+\]
+Therefore, the corresponding weights on the original factors are
+\[
+\boxed{\bm w_{t-1}=\bm R_{t-1}^{\top}\bm b}.
+\]
+After computing these factor weights, normalize them, for example to unit
+gross exposure:
+\[
+\bm w_{t-1}
+\leftarrow
+\frac{\bm w_{t-1}}{\sum_{i=1}^{K}|w_{i,t-1}|}.
+\]
+
+The interaction weights can be estimated with regularized mean-variance
+optimization:
+\[
+\widehat{\bm b}(\lambda)
+=
+(\widehat{\bm\Sigma}_z+\lambda\bm I)^{-1}
+(\widehat{\bm\mu}_z+\lambda\bm b_0),
+\]
+where $\lambda$ controls shrinkage toward a benchmark $\bm b_0$. Choose
+$\lambda$ using validation data and evaluate the selected model on later,
+untouched test data.
+
+\section*{4. Core comparison}
+
+The empirical analysis can compare:
+\begin{enumerate}
+    \item static equal weights;
+    \item a simple factor-momentum rule; and
+    \item regularized dynamic factor timing.
+\end{enumerate}
+All weights for period $t$ must use only information available by $t-1$.
+The three strategies should be compared over identical dates using return,
+volatility, Sharpe ratio, maximum drawdown, and turnover.
+
+\section*{References}
+
+Ehsani and Linnainmaa (2022), \textit{Factor Momentum and the Momentum
+Factor}. Lehnherr, Mehta, and Nagel, \textit{Dynamic Factor Timing} and
+\textit{Optimal Factor Timing in a High-Dimensional Setting}.
+
+\end{document}
