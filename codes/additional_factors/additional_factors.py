@@ -148,3 +148,66 @@ def volatility_ratio_factor(
         lambda x: x.rolling(long_window, min_periods=long_window).std(ddof=1))
     value = (short_vol / long_vol).where(long_vol > 0)
     return _output(d, value, formation_dates, calendar)
+
+def main() -> None:
+    """Save monthly UMR/VR signals and holding-end-dated long-short returns."""
+    from pathlib import Path
+    import sys
+    from tempfile import TemporaryDirectory
+
+    root = Path(__file__).resolve().parents[2]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from codes.models.factor_return import calculate_factor_return
+
+    data = root / "data"
+    forward = pd.read_parquet(data / "returns/monthly_forward_return.parquet")
+    universe = pd.read_parquet(data / "universe/universe_base_monthly.parquet")
+    forward["date"] = pd.to_datetime(forward["date"]).dt.normalize()
+    forward["holding_end"] = pd.to_datetime(forward["holding_end"]).dt.normalize()
+    universe["date"] = pd.to_datetime(universe["date"]).dt.normalize()
+    formation_dates = forward["date"].drop_duplicates().sort_values()
+    last_complete = forward.loc[forward["holding_end"].notna(), "date"].max()
+    eligible = forward.loc[np.isfinite(forward["forward_return"]), ["date", "ticker"]].merge(
+        universe.loc[universe["in_universe"].eq(True), ["date", "ticker"]],
+        on=["date", "ticker"], validate="one_to_one")
+    daily = pd.read_parquet(data / "stock_data/stock_daily.parquet",
+                            columns=["date", "ticker", "adj_close", "high", "low"])
+    print(f"Loaded {len(daily):,} daily rows; calculating on full stock history.", flush=True)
+    factor_dir, return_dir = data / "factors", data / "factor_returns"
+    factor_dir.mkdir(parents=True, exist_ok=True)
+    return_dir.mkdir(parents=True, exist_ok=True)
+    pending = []
+    with TemporaryDirectory(prefix="monthly_additional_", dir=factor_dir) as temporary:
+        for name, calculator, direction in (
+            ("umr", umr_factor, "high"),
+            ("vr", volatility_ratio_factor, "low"),
+        ):
+            factor = calculator(daily, formation_dates=formation_dates)
+            counts = factor.loc[np.isfinite(factor["value"])].merge(
+                eligible, on=["date", "ticker"], validate="one_to_one").groupby("date").size()
+            ready = counts[counts >= 10]
+            if ready.empty:
+                raise ValueError(f"{name}: no date has at least 10 eligible stocks")
+            first = ready.index.min()
+            selected = factor.loc[factor["date"].between(first, last_complete)]
+            returns = calculate_factor_return(selected, forward, universe,
+                                               direction=direction, min_stocks=10)
+            returns = returns.dropna(subset=["factor_return"])
+            for filename, frame, destination in (
+                (f"monthly_{name}.parquet", factor, factor_dir),
+                (f"monthly_{name}_returns.parquet", returns, return_dir),
+            ):
+                staged = Path(temporary) / filename
+                frame.to_parquet(staged, index=False, compression="zstd")
+                pending.append((staged, destination / filename))
+            print(f"{name}: {len(factor):,} signal rows, {len(returns)} return periods; "
+                  f"direction={direction}; skipped {(formation_dates < first).sum()} warmup "
+                  f"and {(formation_dates > last_complete).sum()} incomplete dates", flush=True)
+        for staged, destination in pending:
+            staged.replace(destination)
+            print(f"Saved {destination.relative_to(root)}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
